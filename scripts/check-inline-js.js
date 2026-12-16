@@ -29,7 +29,7 @@ while ((m = re.exec(html)) !== null) {
 
 console.log(`checked ${n} inline scripts in ${path.basename(file)}, ${fail} failed`);
 
-// CSP extraction moved the dashboard's single script to /assets/app.js. Parse it
+// CSP extraction moved the dashboard's single script to public/app.js. Parse it
 // too, or a syntax error there would only surface in the browser.
 const external = path.join(__dirname, '..', 'public', 'app.js');
 if (fs.existsSync(external)) {
