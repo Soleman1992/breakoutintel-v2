@@ -44,8 +44,9 @@ let holdingsAssistant = null; // Holdings Q&A — deterministic (PR-1c)
 app.set('trust proxy', 1);
 
 // ── CSP ───────────────────────────────────────────────────────────────────────
-// Inline <style>/<script> blocks now live in /assets/styles.css and
-// /assets/app.js. The remaining debt is inline event handlers and style="..."
+// Inline <style>/<script> blocks now live in public/styles.css and
+// public/app.js, referenced relatively so GitHub Pages (repo root) and Render
+// both resolve them. The remaining debt is inline event handlers and style="..."
 // attributes (160+ generated across the dashboard), which is why 'unsafe-inline'
 // stays in script-src/style-src for now. CSP_ENFORCE=true flips the header from
 // report-only to enforcing; the other directives (object-src, base-uri,
@@ -105,6 +106,7 @@ const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
 app.get('/', (req, res) => res.sendFile(INDEX_HTML));
 app.get('/index.html', (req, res) => res.redirect(301, '/'));
 app.get('/favicon.ico', (req, res) => res.status(204).end());
+app.use('/public', express.static(PUBLIC_DIR, { dotfiles: 'deny', index: false }));
 app.use('/assets', express.static(PUBLIC_DIR, { dotfiles: 'deny', index: false }));
 
 // ── List query helper: pagination + search + sort for scanner/market arrays ──
