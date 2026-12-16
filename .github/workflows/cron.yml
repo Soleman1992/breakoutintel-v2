@@ -1,0 +1,45 @@
+name: Cron
+
+on:
+  schedule:
+    # Render free instances sleep without traffic; these keep the EOD jobs alive.
+    - cron: '0 11 * * 1-5'   # 16:30 IST - full ranking scan
+    - cron: '15 11 * * 1-5'  # 16:45 IST - OHLCV refresh
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Endpoint to trigger
+        type: choice
+        options:
+          - bars
+          - rankings
+        default: bars
+        required: true
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Trigger cron endpoint
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          SCHEDULE: ${{ github.event.schedule }}
+          JOB_INPUT: ${{ inputs.job }}
+        run: |
+          set -euo pipefail
+          job="${JOB_INPUT:-}"
+          if [ -z "$job" ]; then
+            case "$SCHEDULE" in
+              "0 11 * * 1-5") job=rankings ;;
+              "15 11 * * 1-5") job=bars ;;
+              *) echo "Unexpected schedule: $SCHEDULE"; exit 1 ;;
+            esac
+          fi
+          echo "Triggering /cron/$job"
+          curl --fail-with-body --silent --show-error \
+            --retry 3 --retry-all-errors --retry-delay 15 --max-time 600 \
+            -X POST "https://breakoutintel-v2.onrender.com/cron/$job" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            -H "Accept: application/json"
+          echo
