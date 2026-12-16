@@ -32,6 +32,26 @@ function baseSymbol(sym) {
   return String(sym || '').replace(/\.NS$/i, '').toUpperCase();
 }
 
+function textValue(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return s || null;
+}
+
+function normalizeYahooSector(yahoo) {
+  const sector = textValue(yahoo?.sector);
+  const industry = textValue(yahoo?.industry);
+  if (!sector && !industry) return { sector: null, industry: null };
+  const hay = `${sector || ''} ${industry || ''}`.toLowerCase();
+  let normalized = sector || industry;
+  if (/insurance/.test(hay)) normalized = 'Insurance';
+  else if (/housing finance|mortgage/.test(hay)) normalized = 'Housing Finance';
+  else if (/\bbank(s|ing)?\b/.test(hay)) normalized = 'Banking';
+  else if (/credit services|consumer finance|financial conglomerates|microfinance|nbfc|non[- ]bank|leasing/.test(hay)) normalized = 'NBFC';
+  else if (sector === 'Utilities' || /power|electric utilities|renewable/.test(hay)) normalized = 'Power';
+  return { sector: normalized, industry: industry || sector };
+}
+
 function publicDefinition(def) {
   const { criteria, ...rest } = def;
   return rest;
@@ -43,6 +63,7 @@ class ScannerDirectoryService {
     this.market = opts.market || null;
     this.barStore = opts.barStore || this.market?.barStore || null;
     this.fundamentals = opts.fundamentals || null;
+    this.universeService = opts.universeService || null;
     this.universe = Array.isArray(opts.universe) ? opts.universe : UNIVERSE;
     this.now = opts.now || (() => Date.now());
     this.technicalCacheTtlMs = opts.technicalCacheTtlMs ?? envInt('SCANNER_DIRECTORY_TECH_TTL_MS', 5 * 60 * 1000, 0, 24 * 3600 * 1000);
@@ -60,12 +81,56 @@ class ScannerDirectoryService {
     return DEFINITIONS_BY_ID[String(id)] || null;
   }
 
-  async _loadFundamentalContext() {
+  async _loadUniverse() {
+    if (this.universeService && typeof this.universeService.getUniverse === 'function') {
+      try {
+        const u = await this.universeService.getUniverse();
+        if (u && Array.isArray(u.entries) && u.entries.length) {
+          return {
+            entries: u.entries,
+            total: u.entries.length,
+            source: u.source || 'nse-equity-list',
+            refreshedAt: u.refreshedAt || null,
+            version: u.version || `${u.source || 'nse'}:${u.entries.length}`,
+          };
+        }
+      } catch (e) {
+        console.warn('[ScannerDirectory] universe load failed, using static fallback:', e.message);
+      }
+    }
+    return {
+      entries: this.universe,
+      total: this.universe.length,
+      source: 'static-universe',
+      refreshedAt: null,
+      version: `static-universe:${this.universe.length}`,
+    };
+  }
+
+  _mergeEntries(entries, fundamentalCtx) {
+    const meta = fundamentalCtx?.meta;
+    if (!meta || !meta.size) return entries;
+    return entries.map(entry => {
+      if (!entry || !entry.sym) return entry;
+      const base = baseSymbol(entry.sym);
+      const m = meta.get(base);
+      if (!m) return entry;
+      const norm = normalizeYahooSector(m.yahoo || {});
+      return {
+        ...entry,
+        name: (entry.name && entry.name !== base) ? entry.name : (m.name || entry.name || base),
+        sector: entry.sector || norm.sector || null,
+        industry: entry.industry || norm.industry || null,
+      };
+    });
+  }
+
+  async _loadFundamentalContext(entries = this.universe) {
     const factsBySymbol = new Map();
     const meta = new Map();
     let records = new Map();
     if (this.fundamentals && typeof this.fundamentals.getCachedMany === 'function') {
-      const baseSymbols = [...new Set(this.universe.map(e => baseSymbol(e.sym)).filter(Boolean))];
+      const baseSymbols = [...new Set(entries.map(e => baseSymbol(e.sym)).filter(Boolean))];
       try {
         records = await this.fundamentals.getCachedMany(baseSymbols);
       } catch (e) {
@@ -109,14 +174,15 @@ class ScannerDirectoryService {
     return bars;
   }
 
-  async _loadTechnicalContext(opts = {}) {
+  async _loadTechnicalContext(entries = this.universe, universeVersion = null, opts = {}) {
     const force = opts.refresh === true || opts.refreshTechnical === true;
     const now = this.now();
-    if (!force && this._technicalCache && now - this._technicalCache.at < this.technicalCacheTtlMs) {
+    const cacheVersion = universeVersion || `n:${entries.length}`;
+    if (!force && this._technicalCache && this._technicalCache.version === cacheVersion && now - this._technicalCache.at < this.technicalCacheTtlMs) {
       return this._technicalCache;
     }
 
-    const baseSymbols = [...new Set(this.universe.map(e => baseSymbol(e.sym)).filter(Boolean))];
+    const baseSymbols = [...new Set(entries.map(e => baseSymbol(e.sym)).filter(Boolean))];
     let barsMap = new Map();
     if (this.barStore && typeof this.barStore.getDailyMany === 'function') {
       try {
@@ -137,23 +203,25 @@ class ScannerDirectoryService {
     }
 
     const context = {
-      at: this.now(),
+      at: now,
       factsBySymbol,
       benchmarkBarsCount: benchNorm.length,
       benchmarkReturn6MPct: benchmarkReturn,
       benchmarkAvailable: benchNorm.length > 0,
+      version: cacheVersion,
+      entries: entries,
     };
     this._technicalCache = context;
     return context;
   }
 
-  _coverageFor(def, ctx, contexts, evaluated) {
+  _coverageFor(def, ctx, contexts, evaluated, entries) {
     if (def.category === 'fundamental') {
       let cached = 0;
       let fresh = 0;
       let stale = 0;
       let latestMs = null;
-      for (const entry of this.universe) {
+      for (const entry of entries) {
         if (def.excludedSectors && def.excludedSectors.includes(entry.sector)) continue;
         const m = ctx.meta.get(baseSymbol(entry.sym));
         if (!m) continue;
@@ -180,7 +248,7 @@ class ScannerDirectoryService {
     let withBars = 0;
     let withSma200 = 0;
     let latestBarDate = null;
-    for (const entry of this.universe) {
+    for (const entry of entries) {
       if (def.excludedSectors && def.excludedSectors.includes(entry.sector)) continue;
       const f = tctx.factsBySymbol.get(baseSymbol(entry.sym));
       if (!f) continue;
@@ -200,7 +268,7 @@ class ScannerDirectoryService {
     };
   }
 
-  async _evaluate(def, contexts) {
+  async _evaluate(def, contexts, entries) {
     const startedAt = this.now();
     const now = this.now();
     const isFund = def.category === 'fundamental';
@@ -209,7 +277,7 @@ class ScannerDirectoryService {
     const excludedSet = new Set(def.excludedSectors || []);
 
     const counts = {
-      total: this.universe.length,
+      total: entries.length,
       evaluated: 0,
       matched: 0,
       notMatched: 0,
@@ -222,14 +290,25 @@ class ScannerDirectoryService {
     const gaps = new Map();
     const MAX_SAMPLES = 50;
 
-    for (const entry of this.universe) {
+    for (const entry of entries) {
       if (!entry || !entry.sym) continue;
       const base = baseSymbol(entry.sym);
+      
+      // Check if sector is excluded (including unknown sector case)
       if (excludedSet.has(entry.sector)) {
         counts.excluded++;
         excludedSymbols.push(base);
         continue;
       }
+      
+      // Handle unknown sector exclusion: if excludedSectors is specified but sector is null
+      const isUnclassifiedExclusion = excludedSet.size > 0 && !entry.sector;
+      if (isUnclassifiedExclusion) {
+        counts.excluded++;
+        excludedSymbols.push(base);
+        continue;
+      }
+      
       counts.evaluated++;
       const facts = factsMap.get(base) || {};
       const ev = evaluateDefinition(def, facts);
@@ -302,7 +381,7 @@ class ScannerDirectoryService {
         total: counts.insufficient,
         truncated: counts.insufficient > insufficientSamples.length,
       },
-      coverage: this._coverageFor(def, ctx, contexts, counts.evaluated),
+      coverage: this._coverageFor(def, ctx, contexts, counts.evaluated, entries || []),
       disclaimer: DATA_DISCLAIMER,
     };
   }
@@ -310,37 +389,53 @@ class ScannerDirectoryService {
   async runScanner(id, opts = {}) {
     const def = this.getDefinition(id);
     if (!def) return null;
+    
+    const u = await this._loadUniverse();
+    let entries = u.entries;
     const contexts = { fundamental: null, technical: null };
+    
     if (def.category === 'fundamental') {
-      contexts.fundamental = await this._loadFundamentalContext();
+      contexts.fundamental = await this._loadFundamentalContext(entries);
+      entries = this._mergeEntries(entries, contexts.fundamental);
     } else {
-      contexts.technical = await this._loadTechnicalContext(opts);
+      contexts.technical = await this._loadTechnicalContext(entries, u.version, opts);
     }
-    return this._evaluate(def, contexts);
+    
+    return this._evaluate(def, contexts, entries, u);
   }
 
   async runSummaries(opts = {}) {
+    const u = await this._loadUniverse();
+    const entries = u.entries;
+    
     const [fundamental, technical] = await Promise.all([
-      this._loadFundamentalContext(),
-      this._loadTechnicalContext(opts),
+      this._loadFundamentalContext(entries),
+      this._loadTechnicalContext(entries, u.version, opts),
     ]);
+    
+    const mergedEntries = this._mergeEntries(entries, fundamental);
     const contexts = { fundamental, technical };
+    
     const summaries = [];
     for (const def of DEFINITIONS) {
-      const r = await this._evaluate(def, contexts);
+      const r = await this._evaluate(def, contexts, mergedEntries, u);
+      const coverage = this._coverageFor(def, def.category === 'fundamental' ? fundamental : technical, contexts, r.universe.evaluated, mergedEntries);
       summaries.push({
         id: def.id,
         code: def.code,
         name: def.name,
         category: def.category,
         universe: r.universe,
-        coverage: r.coverage,
+        coverage,
         topDataGaps: r.dataGaps.slice(0, 3),
       });
     }
+    
     return {
       generatedAt: new Date(this.now()).toISOString(),
-      universeTotal: this.universe.length,
+      universeTotal: u.total,
+      universeSource: u.source,
+      universeRefreshedAt: u.refreshedAt,
       definitions: summaries,
       disclaimer: DATA_DISCLAIMER,
     };
@@ -351,7 +446,8 @@ class ScannerDirectoryService {
     let cacheStats = { available: false, symbols: 0, fresh: 0, stale: 0, latestFetchedAt: null };
     if (this.fundamentals && typeof this.fundamentals.cacheStats === 'function') {
       try {
-        cacheStats = await this.fundamentals.cacheStats();
+        const u = await this._loadUniverse();
+        cacheStats = await this.fundamentals.cacheStats(u.entries.map(e => baseSymbol(e.sym)));
       } catch (e) {
         cacheStats = { available: false, symbols: 0, fresh: 0, stale: 0, latestFetchedAt: null, error: e.message };
       }
@@ -360,10 +456,14 @@ class ScannerDirectoryService {
     if (this.barStore && typeof this.barStore.freshness === 'function') {
       try { barFreshness = await this.barStore.freshness(); } catch (e) { barFreshness = { ok: false, error: e.message }; }
     }
-    const universeTotal = this.universe.length;
+    const u = await this._loadUniverse();
+    const universeTotal = u.total;
+    const baseSymbols = u.entries.map(e => baseSymbol(e.sym));
     return {
       generatedAt: new Date(now).toISOString(),
       universeTotal,
+      universeSource: u.source,
+      universeRefreshedAt: u.refreshedAt,
       fundamentalsCache: {
         ...cacheStats,
         missing: Math.max(0, universeTotal - (cacheStats.symbols || 0)),

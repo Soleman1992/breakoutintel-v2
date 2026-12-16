@@ -1217,6 +1217,14 @@ async function start() {
     market   = new MarketDataService(safeRedis, db);
     nseData  = new NSEDataService(safeRedis);
     scanner  = new ScannerService(safeRedis, nseData);
+    
+    // Initialize universe service
+    const UniverseService = require('./services/universeService');
+    const universeService = new UniverseService(db, { nseData });
+    // Start background refresh but don't await (non-blocking)
+    universeService.init().catch(e => console.warn('[UniverseService] Initial load failed:', e.message));
+    universeService.startScheduler();
+    
     // Pass existing instances — WebSocket reuses them instead of creating a second scanner
     // AlertsEngine — must be created before WebSocket so WS can broadcast alerts
     const AlertsEngine = require('./services/alertsEngine');
@@ -1227,6 +1235,7 @@ async function start() {
 
     console.log('[Market] Data service ready ✓');
     console.log('[NSEData] NSE data service ready ✓');
+    console.log('[UniverseService] NSE equity list service ready ✓');
     console.log('[Scanner] Breakout scanner ready ✓');
     console.log('[WebSocket] Streaming on /ws ✓');
 
@@ -1245,7 +1254,7 @@ async function start() {
     if (db && market?.barStore?.isEnabled()) {
       try {
         const BarSync = require('./services/barSync');
-        barSync = new BarSync(db, market);
+        barSync = new BarSync(db, market, { universeService });
         if (process.env.BAR_SYNC_ENABLED !== 'false') {
           barSync.startScheduler();
         } else {
@@ -1271,6 +1280,7 @@ async function start() {
         market,
         barStore: market?.barStore || null,
         fundamentals,
+        universeService,
       });
       app.use('/scanner-directory', require('./routes/scannerDirectory')(scannerDirectory));
       console.log('[ScannerDirectory] 28 scanners + fundamentals cache ready ✓');
@@ -1637,9 +1647,44 @@ async function start() {
     } catch (e) {
       res.status(500).json({ ok: false, error: e.message });
     }
-  });
+   });
 
-  // POST /cron/telegram — authenticated daily digest (opt-in).
+   // POST /cron/universe — authenticated NSE equity list refresh
+   // Fetches latest NSE equity list and updates the database
+   app.post('/cron/universe', async (req, res) => {
+     try {
+       const auth = verifyCronRequest(req);
+       if (!auth.configured) {
+         return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+       }
+       if (!auth.ok) {
+         return res.status(401).json({ ok: false, error: 'Unauthorized' });
+       }
+       if (!universeService) {
+         return res.status(503).json({ ok: false, error: 'Universe service not configured' });
+       }
+       if (!db) {
+         return res.status(503).json({ ok: false, error: 'DATABASE_URL required to persist universe' });
+       }
+       
+       const force = req.query.force === '1' || req.query.force === 'true';
+       const result = await universeService.refresh();
+       console.log('[Cron] Universe refresh:', JSON.stringify({
+         total: result.total,
+         source: result.source,
+         refreshedAt: result.refreshedAt,
+         version: result.version,
+         force,
+         durationMs: universeService.lastRefresh?.durationMs || null,
+       }));
+       res.json({ ok: true, message: 'Universe refresh completed', ...result });
+     } catch (e) {
+       console.warn('[Cron] Universe refresh error:', e.message);
+       res.status(500).json({ ok: false, error: e.message });
+     }
+   });
+
+   // POST /cron/telegram — authenticated daily digest (opt-in).
   // Deduped per IST day unless ?force=1. No token/chat id in the response.
   app.post('/cron/telegram', async (req, res) => {
     try {

@@ -44,6 +44,12 @@ function rawNum(v) {
   return null;
 }
 
+function rawText(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return s || null;
+}
+
 function parseRetryAfterMs(value) {
   if (!value) return null;
   const asNumber = Number(value);
@@ -189,18 +195,28 @@ class FundamentalsService {
     }
   }
 
-  async cacheStats() {
+  async cacheStats(symbols = null) {
     if (!this.db) {
       return { available: false, symbols: 0, fresh: 0, stale: 0, latestFetchedAt: null, ttlHours: this.ttlHours };
     }
+    let cleaned = null;
+    if (Array.isArray(symbols)) {
+      cleaned = [...new Set(symbols.map(cleanSymbol).filter(Boolean))];
+      if (!cleaned.length) {
+        return { available: true, symbols: 0, fresh: 0, stale: 0, latestFetchedAt: null, ttlHours: this.ttlHours };
+      }
+    }
     try {
       const cutoff = new Date(this.now() - this.ttlMs());
+      const where = cleaned ? 'WHERE symbol = ANY($2::text[])' : '';
+      const params = cleaned ? [cutoff, cleaned] : [cutoff];
       const { rows } = await this.db.query(
         `SELECT COUNT(*)::int AS symbols,
                 COUNT(*) FILTER (WHERE fetched_at >= $1::timestamptz)::int AS fresh,
                 MAX(fetched_at) AS latest
-           FROM stock_fundamentals`,
-        [cutoff.toISOString()]
+           FROM stock_fundamentals
+           ${where}`,
+        params
       );
       const r = rows[0] || {};
       const symbols = r.symbols || 0;
@@ -396,7 +412,7 @@ class FundamentalsService {
       try {
         const session = await this._ensureYahooSession(attempt > 0);
         const url = `${YAHOO_QUOTE_SUMMARY}/${encodeURIComponent(yahooSymbol)}`
-          + `?modules=financialData%2CdefaultKeyStatistics&crumb=${encodeURIComponent(session.crumb)}`;
+          + `?modules=financialData%2CdefaultKeyStatistics%2CassetProfile&crumb=${encodeURIComponent(session.crumb)}`;
         const resp = await this.http.get(url, {
           headers: {
             ...this.httpHeaders,
@@ -443,11 +459,16 @@ class FundamentalsService {
       const currentRatio = rawNum(result.financialData?.currentRatio);
       const evRaw = rawNum(result.defaultKeyStatistics?.enterpriseValue);
       const enterpriseValueCr = evRaw != null ? evRaw / 1e7 : null;
-      return {
+      const out = {
         currentRatio,
         enterpriseValueCr,
         fetchedAt,
       };
+      const sector = rawText(result.assetProfile?.sector);
+      const industry = rawText(result.assetProfile?.industry);
+      if (sector) out.sector = sector;
+      if (industry) out.industry = industry;
+      return out;
     } catch (e) {
       return {
         currentRatio: null,

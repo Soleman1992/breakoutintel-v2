@@ -23,6 +23,7 @@ class BarSync {
   constructor(db, market, opts = {}) {
     this.db = db;
     this.market = market;
+    this.universeService = opts.universeService || null;
     this.bars = new BarStore(db);
     this.isRunning = false;
     this.lastRunAt = null;
@@ -31,6 +32,20 @@ class BarSync {
     this.timer = null;
     this.batchSize = Math.max(1, parseInt(opts.batchSize ?? process.env.BAR_SYNC_BATCH ?? '5', 10));
     this.delayMs = Math.max(0, parseInt(opts.delayMs ?? process.env.BAR_SYNC_DELAY_MS ?? '600', 10));
+  }
+
+  async _getSymbols() {
+    if (this.universeService && typeof this.universeService.getUniverse === 'function') {
+      try {
+        const u = await this.universeService.getUniverse();
+        if (u && Array.isArray(u.entries)) {
+          return u.entries.map(e => String(e.sym || '').replace(/\.NS$/i, '').toUpperCase()).filter(Boolean);
+        }
+      } catch (e) {
+        console.warn('[BarSync] universe service failed, using static fallback:', e.message);
+      }
+    }
+    return this._defaultSymbols();
   }
 
   _defaultSymbols() {
@@ -78,7 +93,7 @@ class BarSync {
 
       let symbols = Array.isArray(opts.symbols) && opts.symbols.length
         ? opts.symbols.map(s => String(s).replace(/\.NS$/i, '').toUpperCase())
-        : this._defaultSymbols();
+        : await this._getSymbols();
       symbols = [...new Set(symbols)];
 
       const limit = parseInt(opts.limit ?? process.env.BAR_SYNC_LIMIT ?? '0', 10);

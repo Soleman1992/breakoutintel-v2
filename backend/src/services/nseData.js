@@ -67,6 +67,16 @@ class NSEDataService {
     }
   }
 
+  async fetchStaticText(url, timeout = 12000) {
+    const result = await this._staticGet(url, timeout);
+    if (!result.ok) {
+      const err = new Error(result.error || 'NSE static fetch failed');
+      err.code = 'NSE_STATIC_FETCH_FAILED';
+      throw err;
+    }
+    return typeof result.data === 'string' ? result.data : String(result.data == null ? '' : result.data);
+  }
+
   // ══════════════════════════════════════════════════════════════════════════
   // BULK DEALS
   // ══════════════════════════════════════════════════════════════════════════

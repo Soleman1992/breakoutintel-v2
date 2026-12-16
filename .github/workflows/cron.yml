@@ -14,12 +14,18 @@ on:
           - bars
           - rankings
           - fundamentals
+          - universe
         default: bars
         required: true
       limit:
         description: Batch limit for fundamentals (1-25)
         type: string
         default: '8'
+        required: false
+      force:
+        description: Force refresh for universe (true/false)
+        type: string
+        default: 'false'
         required: false
 
 jobs:
@@ -28,29 +34,37 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Trigger cron endpoint
-        env:
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          SCHEDULE: ${{ github.event.schedule }}
-          JOB_INPUT: ${{ inputs.job }}
-          LIMIT_INPUT: ${{ inputs.limit }}
+         env:
+           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+           SCHEDULE: ${{ github.event.schedule }}
+           JOB_INPUT: ${{ inputs.job }}
+           LIMIT_INPUT: ${{ inputs.limit }}
+           FORCE_INPUT: ${{ inputs.force }}
         run: |
           set -euo pipefail
           job="${JOB_INPUT:-}"
           if [ -z "$job" ]; then
-            case "$SCHEDULE" in
-              "0 11 * * 1-5") job=rankings ;;
-              "15 11 * * 1-5") job=bars ;;
-              *) echo "Unexpected schedule: $SCHEDULE"; exit 1 ;;
-            esac
+           case "$SCHEDULE" in
+             "0 11 * * 1-5") job=rankings ;;
+             "15 11 * * 1-5") job=bars ;;
+             "30 11 * * 1") job=universe ;;  # 17:00 IST Monday - weekly universe refresh
+             *) echo "Unexpected schedule: $SCHEDULE"; exit 1 ;;
+           esac
           fi
           url="https://breakoutintel-v2.onrender.com/cron/$job"
-          if [ "$job" = "fundamentals" ]; then
-            limit="${LIMIT_INPUT:-8}"
-            case "$limit" in
-              ''|*[!0-9]*) echo "Fundamentals limit must be an integer from 1 to 25"; exit 1 ;;
-            esac
-            url="$url?limit=$limit"
-          fi
+           if [ "$job" = "fundamentals" ] || [ "$job" = "universe" ]; then
+             if [ "$job" = "fundamentals" ]; then
+               limit="${LIMIT_INPUT:-8}"
+               case "$limit" in
+                 ''|*[!0-9]*) echo "Fundamentals limit must be an integer from 1 to 25"; exit 1 ;;
+               esac
+               url="$url?limit=$limit"
+             fi
+             if [ "$job" = "universe" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+               force="${FORCE_INPUT:-0}"
+               url="$url?force=$force"
+             fi
+           fi
           echo "Triggering /cron/$job"
           curl --fail-with-body --silent --show-error \
             --retry 3 --retry-all-errors --retry-delay 15 --max-time 600 \
