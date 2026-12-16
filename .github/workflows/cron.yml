@@ -13,8 +13,14 @@ on:
         options:
           - bars
           - rankings
+          - fundamentals
         default: bars
         required: true
+      limit:
+        description: Batch limit for fundamentals (1-25)
+        type: string
+        default: '8'
+        required: false
 
 jobs:
   trigger:
@@ -26,6 +32,7 @@ jobs:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
           SCHEDULE: ${{ github.event.schedule }}
           JOB_INPUT: ${{ inputs.job }}
+          LIMIT_INPUT: ${{ inputs.limit }}
         run: |
           set -euo pipefail
           job="${JOB_INPUT:-}"
@@ -36,10 +43,18 @@ jobs:
               *) echo "Unexpected schedule: $SCHEDULE"; exit 1 ;;
             esac
           fi
+          url="https://breakoutintel-v2.onrender.com/cron/$job"
+          if [ "$job" = "fundamentals" ]; then
+            limit="${LIMIT_INPUT:-8}"
+            case "$limit" in
+              ''|*[!0-9]*) echo "Fundamentals limit must be an integer from 1 to 25"; exit 1 ;;
+            esac
+            url="$url?limit=$limit"
+          fi
           echo "Triggering /cron/$job"
           curl --fail-with-body --silent --show-error \
             --retry 3 --retry-all-errors --retry-delay 15 --max-time 600 \
-            -X POST "https://breakoutintel-v2.onrender.com/cron/$job" \
+            -X POST "$url" \
             -H "Authorization: Bearer $CRON_SECRET" \
             -H "Accept: application/json"
           echo
