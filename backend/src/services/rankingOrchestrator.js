@@ -706,13 +706,14 @@ class RankingOrchestrator {
                 : tier     ? REDIS_KEYS.rankTier(tier)
                 :            REDIS_KEYS.rankAll;
 
-      // ZREVRANGEBYSCORE: highest scores first
-      const members = await this.redis.zRangeByScoreWithScores(key, minScore, 100, {
-        REV: true, LIMIT: { offset: 0, count: limit },
+      // ZRANGE ... REV: highest scores first (node-redis ZRANGEBYSCORE
+      // ignores REV, which silently returned the lowest scores instead).
+      const members = await this.redis.zRangeWithScores(key, 0, Math.max(0, limit - 1), {
+        REV: true,
       });
 
       const results = await Promise.all(
-        members.map(async ({ value: ticker }) => {
+        members.filter(({ score }) => score >= minScore).map(async ({ value: ticker }) => {
           const raw = await this.redis.get(REDIS_KEYS.stockRecord(ticker));
           if (!raw) return null; // sorted-set member outlived its full record
           try { return JSON.parse(raw); } catch { return null; }
