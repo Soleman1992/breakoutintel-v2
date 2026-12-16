@@ -7,11 +7,18 @@
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
     "worker": "node src/worker.js",
+    "test": "node scripts/runTests.js",
+    "check:syntax": "node scripts/checkSyntax.js",
+    "verify": "npm run check:syntax && npm test",
+    "news:backfill": "node scripts/backfillNewsScores.js",
+    "bars:backfill": "node scripts/backfillBars.js",
+    "holdings:create-user": "node scripts/createHoldingsUser.js",
     "db:migrate": "psql $DATABASE_URL -f src/models/schema.sql"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.24.3",
     "axios": "^1.7.2",
+    "bcryptjs": "^2.4.3",
     "compression": "^1.7.4",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
@@ -19,6 +26,7 @@
     "express-rate-limit": "^7.3.1",
     "fast-xml-parser": "^5.9.3",
     "helmet": "^7.1.0",
+    "jsonwebtoken": "^9.0.3",
     "pg": "^8.22.0",
     "redis": "^4.6.14",
     "ws": "^8.17.1"

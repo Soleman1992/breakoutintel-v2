@@ -7,6 +7,8 @@
 // future analytics do not depend solely on the in-memory UNIVERSE lookup.
 
 const { UNIVERSE, UNIVERSE_MAP } = require('./universe');
+const charges = require('./charges');
+const riskTools = require('./riskSizing');
 
 // Build a deduplicated search index once at startup
 // Each entry: { sym, nseSymbol, name, exchange, sector, industry, cap }
@@ -120,6 +122,7 @@ class PortfolioService {
       `SELECT id, symbol, exchange, company_name, sector, industry,
               quantity, average_buy_price,
               buy_date, stop_loss, target, notes, status,
+              charges_buy_total, realized_pnl_net,
               created_at, updated_at
          FROM positions
         WHERE user_id = $1
@@ -141,6 +144,9 @@ class PortfolioService {
         positions: positions.map(p => ({ ...p, priceOk: false, cmp: null,
           investedValue: Number(p.quantity) * Number(p.average_buy_price),
           currentValue: null, pnl: null, pnlPct: null,
+          entryCharges: p.charges_buy_total != null ? Number(p.charges_buy_total) : null,
+          estimatedExitCharges: null, netCurrentValue: null,
+          netPnl: null, netPnlPct: null,
           allocationPct: null, daysHeld: daysBetween(p.buy_date),
           stopLossDistance: null, targetDistance: null })),
         missingPrices: positions.map(p => p.symbol),
@@ -175,6 +181,28 @@ class PortfolioService {
       const allocationPct = totalInvested > 0 ? (investedValue / totalInvested) * 100 : null;
       const daysHeld      = daysBetween(p.buy_date);
 
+      // Net figures: entry charges recorded on the position + modeled exit
+      // costs at the current price. netPnl is only reported when entry
+      // charges are known — never silently assumed to be zero.
+      const entryCharges = p.charges_buy_total != null
+        ? Number(p.charges_buy_total)
+        : null;
+      let estimatedExitCharges = null;
+      let netCurrentValue      = null;
+      let netPnl               = null;
+      let netPnlPct            = null;
+      if (charges.chargesEnabled() && priceOk) {
+        estimatedExitCharges = charges.computeCharges({
+          side: 'sell', product: 'delivery', exchange: p.exchange,
+          quantity: Number(p.quantity), price: cmp,
+        }).total;
+        netCurrentValue = charges.round2(currentValue - estimatedExitCharges);
+        if (entryCharges != null) {
+          netPnl    = charges.round2(pnl - entryCharges - estimatedExitCharges);
+          netPnlPct = investedValue > 0 ? (netPnl / investedValue) * 100 : null;
+        }
+      }
+
       const stopLossDistance = (priceOk && p.stop_loss)
         ? ((cmp - Number(p.stop_loss)) / cmp) * 100
         : null;
@@ -189,6 +217,11 @@ class PortfolioService {
         currentValue,
         pnl,
         pnlPct,
+        entryCharges,
+        estimatedExitCharges,
+        netCurrentValue,
+        netPnl,
+        netPnlPct,
         allocationPct,
         daysHeld,
         stopLossDistance,
@@ -204,6 +237,72 @@ class PortfolioService {
       positions: enriched,
       missingPrices,
       partialPrices: missingPrices.length > 0,
+    };
+  }
+
+  // ── Trailing-stop suggestions (Phase 3, opt-in) ───────────────────────────
+  // On-demand only: fetches daily bars per open position, computes an ATR trail
+  // from the highest high since entry, and returns a suggestion. It never writes
+  // a stop — the user applies it explicitly via PUT /portfolio/positions/:id.
+  async getTrailingStopSuggestions(userId) {
+    if (!riskTools.enabled()) {
+      return {
+        enabled: false,
+        positions: [],
+        message: 'Risk tools are disabled (set RISK_TOOLS_ENABLED=true to enable them).',
+      };
+    }
+
+    const { positions } = await this.getEnrichedPositions(userId);
+    const open = positions.filter(p => p.status === 'open' || p.status === 'partial');
+    if (!open.length) {
+      return { enabled: true, positions: [], message: 'No open positions.' };
+    }
+    if (!this.market) {
+      return {
+        enabled: true,
+        positions: [],
+        reason: 'market_unavailable',
+        message: 'Market data service is not available, so trailing stops cannot be computed.',
+      };
+    }
+
+    const CONCURRENCY = 4;
+    const results = [];
+
+    for (let i = 0; i < open.length; i += CONCURRENCY) {
+      const batch = open.slice(i, i + CONCURRENCY);
+      const settled = await Promise.allSettled(batch.map(async p => {
+        const bars = await this.market.fetchDailyOHLCV(toYahooSymbol(p.symbol, p.exchange));
+        return riskTools.suggestTrailingStop({
+          bars: bars || [],
+          buyDate: p.buy_date,
+          currentStop: p.stop_loss,
+          lastPrice: p.cmp,
+        });
+      }));
+
+      batch.forEach((p, j) => {
+        const r = settled[j].status === 'fulfilled'
+          ? settled[j].value
+          : { applicable: false, reason: 'fetch_failed', suggestedStop: null };
+        results.push({
+          positionId: p.id,
+          symbol: p.symbol,
+          cmp: p.cmp,
+          buyDate: p.buy_date ? new Date(p.buy_date).toISOString().slice(0, 10) : null,
+          currentStop: p.stop_loss != null ? Number(p.stop_loss) : null,
+          ...r,
+        });
+      });
+    }
+
+    return {
+      enabled: true,
+      positions: results,
+      atrPeriod: riskTools.DEFAULT_ATR_PERIOD,
+      atrMultiple: riskTools.DEFAULT_ATR_MULTIPLE,
+      message: null,
     };
   }
 
@@ -231,12 +330,33 @@ class PortfolioService {
       ? (totalPnL / investedAvailable) * 100
       : null;
 
+    // Net-of-charges summary (only when the charge model is enabled).
+    // netUnrealizedPnL covers only positions whose entry charges are known;
+    // netPnlPositions reports that coverage so the UI can be honest.
+    const chargesEnabled = charges.chargesEnabled();
+    const netPositions   = positions.filter(p => p.netPnl != null);
+    const netInvested    = netPositions.reduce((s, p) => s + (p.investedValue || 0), 0);
+    const netUnrealizedPnL = netPositions.length
+      ? charges.round2(netPositions.reduce((s, p) => s + p.netPnl, 0))
+      : null;
+    const netUnrealizedPnLPct = (netUnrealizedPnL != null && netInvested > 0)
+      ? (netUnrealizedPnL / netInvested) * 100
+      : null;
+    const estimatedExitCosts = chargesEnabled
+      ? charges.round2(positions.reduce((s, p) => s + (p.estimatedExitCharges || 0), 0))
+      : null;
+
     return {
       positionCount,
       totalInvested,
       currentValue,
       totalPnL,
       totalPnLPct,
+      chargesEnabled,
+      netUnrealizedPnL,
+      netUnrealizedPnLPct,
+      netPnlPositions: netPositions.length,
+      estimatedExitCosts,
       partialPrices,
       missingPrices,
       pricesAt: new Date().toISOString(),
@@ -245,11 +365,10 @@ class PortfolioService {
   }
 
   // ── POST — add a position ──────────────────────────────────────────────────
-  // Ensures a `users` row exists for this placeholder x-user-id before any
-  // write that has a FK to users(id). Needed because there is no auth system
-  // yet -- the frontend sends one fixed UUID as a placeholder, which was
-  // never provisioned as an actual row. Idempotent (ON CONFLICT DO NOTHING),
-  // so safe to call on every write.
+  // Ensures a `users` row exists for this authenticated Holdings user before any
+  // write that has a FK to users(id). requirePortfolioAuth already provisions
+  // the row when the user authenticates; this is a defensive, idempotent
+  // fallback (ON CONFLICT DO NOTHING) for callers that bypass the middleware.
   async _ensureUser(userId) {
     await this.db.query(
       `INSERT INTO users (id, email, password, name)
@@ -290,14 +409,25 @@ class PortfolioService {
       || UNIVERSE_MAP[`${symbol.toUpperCase()}${suffix}`]?.cap
       || null;
 
+    // Entry charges are modeled at the recorded quantity/price when enabled.
+    // This keeps manual entries comparable to trades executed via
+    // TransactionService; the figure is deterministic, not market data.
+    const entryCharges = charges.chargesEnabled()
+      ? charges.computeCharges({
+          side: 'buy', product: 'delivery', exchange: exch,
+          quantity: Number(quantity), price: Number(average_buy_price),
+        }).total
+      : null;
+
     const { rows } = await this.db.query(
       `INSERT INTO positions
          (user_id, symbol, exchange, company_name, sector, industry,
-          cap_category, quantity, average_buy_price, buy_date, stop_loss, target, notes)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          cap_category, quantity, average_buy_price, buy_date, stop_loss, target, notes,
+          charges_buy_total)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING id, symbol, exchange, company_name, sector, industry,
                  cap_category, quantity, average_buy_price, buy_date, stop_loss, target,
-                 notes, status, created_at, updated_at`,
+                 notes, status, charges_buy_total, realized_pnl_net, created_at, updated_at`,
       [
         userId,
         symbol.toUpperCase(),
@@ -312,6 +442,7 @@ class PortfolioService {
         stop_loss,
         target,
         notes,
+        entryCharges,
       ]
     );
     return rows[0];
@@ -345,6 +476,14 @@ class PortfolioService {
       throw new Error('No valid fields provided for update');
     }
 
+    // Editing quantity/price invalidates recorded entry charges — NULL means
+    // "not computed" (never a fabricated zero). The next charge-modeled
+    // position on this symbol will rebuild them.
+    if (charges.chargesEnabled()
+        && (data.quantity !== undefined || data.average_buy_price !== undefined)) {
+      setClauses.push('charges_buy_total = NULL');
+    }
+
     values.push(positionId, userId);
 
     const { rows } = await this.db.query(
@@ -353,7 +492,8 @@ class PortfolioService {
         WHERE id = $${idx} AND user_id = $${idx + 1}
         RETURNING id, symbol, exchange, company_name, sector, industry,
                   quantity, average_buy_price, buy_date, stop_loss, target,
-                  notes, status, created_at, updated_at`,
+                  notes, status, charges_buy_total, realized_pnl_net,
+                  created_at, updated_at`,
       values
     );
 
@@ -369,7 +509,9 @@ class PortfolioService {
     const { rows } = await this.db.query(
       `SELECT id, position_id, symbol, exchange, company_name,
               action, transaction_type, quantity, price, total_value,
-              pnl, pnl_pct, holding_days, notes, executed_at
+              pnl, pnl_pct, holding_days, notes,
+              charges_total, charges_breakdown, net_pnl, net_value, product,
+              executed_at
          FROM trade_history
         WHERE user_id = $1
         ORDER BY executed_at DESC`,
@@ -391,7 +533,9 @@ class PortfolioService {
          COUNT(*) FILTER (WHERE status = 'closed' AND realized_pnl <= 0) AS losing_trades,
          COALESCE(SUM(realized_pnl) FILTER (WHERE status = 'closed'), 0) AS total_realized_pnl,
          COALESCE(SUM(realized_pnl) FILTER (WHERE status = 'closed' AND realized_pnl > 0), 0) AS gross_profit,
-         COALESCE(ABS(SUM(realized_pnl) FILTER (WHERE status = 'closed' AND realized_pnl <= 0)), 0) AS gross_loss
+         COALESCE(ABS(SUM(realized_pnl) FILTER (WHERE status = 'closed' AND realized_pnl <= 0)), 0) AS gross_loss,
+         COUNT(*) FILTER (WHERE status = 'closed' AND realized_pnl_net IS NOT NULL) AS net_pnl_trades,
+         SUM(realized_pnl_net) FILTER (WHERE status = 'closed') AS total_realized_pnl_net
        FROM positions
       WHERE user_id = $1`,
       [userId]
@@ -427,6 +571,9 @@ class PortfolioService {
       winRate:               closedTrades > 0 ? (winningTrades / closedTrades) * 100 : null,
       lossRate:              closedTrades > 0 ? (losingTrades  / closedTrades) * 100 : null,
       totalRealizedPnL:      Number(p.total_realized_pnl) || 0,
+      totalRealizedPnLNet:   p.total_realized_pnl_net != null ? Number(p.total_realized_pnl_net) : null,
+      netPnlTrades:          parseInt(p.net_pnl_trades) || 0,
+      chargesEnabled:        charges.chargesEnabled(),
       grossProfit,
       grossLoss,
       avgWinner:             winningTrades > 0 ? grossProfit / winningTrades : null,

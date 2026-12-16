@@ -48,6 +48,7 @@ const REDIS_KEYS = {
   rankAll:      'rankings:all',          // SORTED SET — consensus score
   rankCategory: (cat)  => `rankings:${cat.toLowerCase()}`,
   rankTier:     (tier) => `rankings:tier:${tier}`,
+  rejects:      'rankings:rejects',      // HASH ticker -> reject record
   stockRecord:  (ticker) => `stock:${ticker}:consensus`,
   stockReject:  (ticker) => `stock:${ticker}:rejected`,
 };
@@ -76,10 +77,11 @@ class RankingOrchestrator {
     this.redis = redisClient;
     this.wss   = wss;
 
-    this.isRunning    = false;
-    this.lastRunId    = null;
-    this.lastRunAt    = null;
-    this.schedulerRef = null;
+    this.isRunning     = false;
+    this.lastRunId     = null;
+    this.lastRunAt     = null;
+    this.schedulerRef  = null;
+    this._lastAttemptAt = 0;
 
     // NSE session cookies (refreshed every 30 min)
     this.nseSession  = null;
@@ -302,11 +304,17 @@ class RankingOrchestrator {
     }
   }
 
-  async persistResults(allResults, runId) {
-    const accepted = allResults.filter(r => r.ok && !r.rejected);
-    const rejected = allResults.filter(r => !r.ok || r.rejected);
+  async persistResults(allResults, runId, tierMeta = null) {
+    // A stock is "evaluated" when the consensus engine produced a score (this
+    // includes tier REJECT). Only non-REJECT tiers are qualified/intraday
+    // candidates. Failed fetches/engine errors never have a score and go to the
+    // reject bucket only. runScan() re-tiers records with calibrateRun() before
+    // calling this, so tier/rejected are final here.
+    const evaluated = allResults.filter(r => r.ok && r.consensusScore != null);
+    const accepted  = evaluated.filter(r => r.tier && r.tier !== 'REJECT' && !r.rejected);
+    const rejected  = allResults.filter(r => !r.ok || r.consensusScore == null || r.tier === 'REJECT' || r.rejected);
 
-    console.log(`[Persist] Accepted: ${accepted.length} | Rejected/failed: ${rejected.length}`);
+    console.log(`[Persist] Evaluated: ${evaluated.length} | Qualified: ${accepted.length} | Rejected/failed: ${rejected.length}`);
 
     // ── Redis Sorted Sets ───────────────────────────────────────────────────
     await this._safeRedisOp(async () => {
@@ -320,6 +328,7 @@ class RankingOrchestrator {
       for (const tier of ['S', 'A', 'B', 'C']) {
         pipeline.del(REDIS_KEYS.rankTier(tier));
       }
+      pipeline.del(REDIS_KEYS.rejects);
       await pipeline.exec();
 
       // Write new rankings
@@ -343,22 +352,30 @@ class RankingOrchestrator {
         await this.redis.setEx(REDIS_KEYS.stockRecord(r.ticker), STOCK_RECORD_TTL, record);
       }
 
-      // Cache rejected stocks with reason
+      // Cache rejected stocks with reason (survives latest-run Redis clears)
       for (const r of rejected) {
-        if (r.ticker) {
-          await this.redis.setEx(
-            REDIS_KEYS.stockReject(r.ticker),
-            STOCK_RECORD_TTL,
-            JSON.stringify({ ticker: r.ticker, category: r.category, rejectReason: r.rejectReason, runId })
-          );
-        }
+        if (!r.ticker) continue;
+        const rejectRecord = JSON.stringify({
+          ticker: r.ticker,
+          category: r.category || null,
+          tier: r.tier || 'REJECT',
+          consensusScore: r.consensusScore ?? null,
+          direction: r.direction || null,
+          rejectReason: r.rejectReason || (r.tier === 'REJECT' ? 'tier_gate' : 'not_evaluated'),
+          runId,
+          at: new Date().toISOString(),
+        });
+        await this.redis.setEx(REDIS_KEYS.stockReject(r.ticker), STOCK_RECORD_TTL, rejectRecord);
+        await this.redis.hSet(REDIS_KEYS.rejects, r.ticker, rejectRecord);
       }
+      await this.redis.expire(REDIS_KEYS.rejects, STOCK_RECORD_TTL);
 
       // Run metadata
       const meta = {
         runId,
         completedAt:   Date.now(),
         totalProcessed: allResults.length,
+        evaluated:     evaluated.length,
         accepted:      accepted.length,
         rejected:      rejected.length,
         tierCounts: {
@@ -367,17 +384,49 @@ class RankingOrchestrator {
           B: accepted.filter(r => r.tier === 'B').length,
           C: accepted.filter(r => r.tier === 'C').length,
         },
+        tierCalibration: tierMeta,
       };
       await this.redis.setEx(REDIS_KEYS.scanMeta(runId), STOCK_RECORD_TTL, JSON.stringify(meta));
       await this.redis.set(REDIS_KEYS.scanLatest, JSON.stringify(meta));
     });
 
     // ── Supabase (pg) persistence ───────────────────────────────────────────
+    // consensus_results.run_id has an FK to scan_runs.run_id. The scan_runs row
+    // MUST be inserted first or every result insert fails with a foreign-key
+    // violation. That was silently swallowed before, which is why Redis held a
+    // fresh snapshot while /rankings/validate kept reading a months-old DB run.
     if (this.db) {
+      let client = null;
       try {
-        // Upsert accepted results (table created in Phase 6 migration)
-        for (const r of accepted) {
-          await this.db.query(`
+        client = typeof this.db.connect === 'function' ? await this.db.connect() : this.db;
+        if (client !== this.db) await client.query('BEGIN');
+
+        await client.query(`
+          INSERT INTO scan_runs (run_id, universe_size, accepted, rejected, tier_counts, completed_at)
+          VALUES ($1, $2, $3, $4, $5, NOW())
+          ON CONFLICT (run_id) DO UPDATE SET
+            universe_size = EXCLUDED.universe_size,
+            accepted      = EXCLUDED.accepted,
+            rejected      = EXCLUDED.rejected,
+            tier_counts   = EXCLUDED.tier_counts,
+            completed_at  = EXCLUDED.completed_at
+        `, [
+          runId,
+          allResults.length,
+          accepted.length,
+          rejected.length,
+          JSON.stringify({
+            S: accepted.filter(r => r.tier === 'S').length,
+            A: accepted.filter(r => r.tier === 'A').length,
+            B: accepted.filter(r => r.tier === 'B').length,
+            C: accepted.filter(r => r.tier === 'C').length,
+          }),
+        ]);
+
+        // Persist every evaluated stock, including tier REJECT, so the DB is a
+        // full audit trail and validation sees the same population as Redis.
+        for (const r of evaluated) {
+          await client.query(`
             INSERT INTO consensus_results (
               run_id, ticker, category, sector, last_price,
               consensus_score, tier, direction,
@@ -422,31 +471,19 @@ class RankingOrchestrator {
           ]);
         }
 
-        // Record the scan run
-        await this.db.query(`
-          INSERT INTO scan_runs (run_id, universe_size, accepted, rejected, tier_counts, completed_at)
-          VALUES ($1, $2, $3, $4, $5, NOW())
-          ON CONFLICT (run_id) DO NOTHING
-        `, [
-          runId,
-          allResults.length,
-          accepted.length,
-          rejected.length,
-          JSON.stringify({
-            S: accepted.filter(r => r.tier === 'S').length,
-            A: accepted.filter(r => r.tier === 'A').length,
-            B: accepted.filter(r => r.tier === 'B').length,
-            C: accepted.filter(r => r.tier === 'C').length,
-          }),
-        ]);
-        console.log('[Persist] PostgreSQL upsert complete');
+        if (client !== this.db) await client.query('COMMIT');
+        console.log(`[Persist] PostgreSQL complete — run ${runId}, ${evaluated.length} evaluated rows`);
       } catch (e) {
-        // Table may not exist yet (Phase 6 migration pending) — non-fatal
+        if (client && client !== this.db) {
+          try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }
+        }
         if (e.message?.includes('does not exist')) {
           console.warn('[Persist] DB table not found — run Phase 6 migration. Redis data is live.');
         } else {
           console.warn('[Persist] DB write failed:', e.message);
         }
+      } finally {
+        if (client && client !== this.db && typeof client.release === 'function') client.release();
       }
     }
 
@@ -470,7 +507,11 @@ class RankingOrchestrator {
 
   /**
    * Full scan: universe → filter → engines → consensus → persist.
-   * @param {Object} opts — { dryRun: bool, categoryFilter: string[] }
+   * @param {Object} opts — { dryRun: bool }
+   *
+   * Category-filtered scans are intentionally unsupported: persistResults
+   * replaces the entire latest snapshot, so scanning only a subset would wipe
+   * other categories while presenting a partial run as current.
    */
   async runScan(opts = {}) {
     if (this.isRunning) {
@@ -479,19 +520,14 @@ class RankingOrchestrator {
     }
 
     this.isRunning = true;
+    this._lastAttemptAt = Date.now();
     const runId    = `run_${Date.now()}`;
     const started  = Date.now();
     console.log(`[Orchestrator] ── Scan started — runId: ${runId} ──`);
 
     try {
       // Step 1: Load universe
-      let universe = await this.loadUniverse();
-
-      // Optional: restrict to specific categories (e.g. intraday fast-path)
-      if (opts.categoryFilter?.length) {
-        universe = universe.filter(s => opts.categoryFilter.includes(s.category));
-        console.log(`[Orchestrator] Category filter: ${opts.categoryFilter.join(', ')} → ${universe.length} stocks`);
-      }
+      const universe = await this.loadUniverse();
 
       // Step 2: Apply filters
       const { eligible, rejected: filteredOut } = this.applyFilters(universe);
@@ -510,8 +546,24 @@ class RankingOrchestrator {
         ticker: s.ticker, category: s.category, ok: false, rejectReason: s.rejectReason,
       }));
 
-      // Step 5: Persist
-      const accepted = await this.persistResults(allResults, runId);
+      // Step 5a: Calibrate tiers against this run's own score distribution.
+      // Absolute gates are unreachable with the current engine score band, so
+      // raw run() tiers would publish an all-REJECT ranking (or nothing at all
+      // once REJECT rows are filtered). Calibration is deterministic and keeps
+      // absolute quality floors. Small samples fall back to absolute gates.
+      const calibration = consensus.calibrateRun(allResults);
+      const calibratedResults = calibration.results;
+      if (calibration.meta) {
+        console.log(`[Orchestrator] Tier calibration: ${calibration.meta.method}` +
+          (calibration.meta.cutoffs
+            ? ` — S≥${calibration.meta.cutoffs.S} A≥${calibration.meta.cutoffs.A} ` +
+              `B≥${calibration.meta.cutoffs.B} C≥${calibration.meta.cutoffs.C} ` +
+              `(n=${calibration.meta.sample})`
+            : ` — ${calibration.meta.reason}`));
+      }
+
+      // Step 5b: Persist
+      const accepted = await this.persistResults(calibratedResults, runId, calibration.meta);
 
       const elapsed = ((Date.now() - started) / 1000).toFixed(1);
       this.lastRunId = runId;
@@ -535,51 +587,103 @@ class RankingOrchestrator {
 
   // ── Scheduler ──────────────────────────────────────────────────────────────
 
+  /** Restore freshness markers after a Render spin-down / restart. */
+  async restoreLastRun() {
+    if (!this.redis?.isReady) return null;
+    try {
+      const raw = await this.redis.get(REDIS_KEYS.scanLatest);
+      if (!raw) return null;
+      const meta = JSON.parse(raw);
+      if (meta?.runId) this.lastRunId = meta.runId;
+      if (meta?.completedAt) this.lastRunAt = meta.completedAt;
+      return meta;
+    } catch (e) {
+      console.warn('[Scheduler] Could not restore last run:', e.message);
+      return null;
+    }
+  }
+
+  _triggerScan(opts, label) {
+    if (this.isRunning) return;
+    // Avoid hammering Yahoo every scheduler tick after a failure.
+    if (Date.now() - this._lastAttemptAt < 10 * 60 * 1000) return;
+    this._lastAttemptAt = Date.now();
+    console.log(`[Scheduler] ${label} triggered`);
+    this.runScan(opts).catch(e => console.error(`[Scheduler] ${label} error:`, e.message));
+  }
+
   /**
-   * Start the scheduler.
-   * EOD scan: daily at 16:30 IST (10:00 UTC).
-   * Intraday fast-path: every 4H during market hours (03:45–10:00 UTC = 09:15–15:30 IST).
+   * Run a full scan only when the last one is older than maxAgeMs.
+   * Used on startup so a deploy/wake-up cannot serve a months-old DB run.
+   */
+  async ensureFresh(opts = {}) {
+    const maxAgeMs = parseInt(opts.maxAgeMs || process.env.RANKINGS_MAX_AGE_MS || String(2 * 3600 * 1000), 10);
+    await this.restoreLastRun();
+    const age = this.lastRunAt ? Date.now() - this.lastRunAt : Infinity;
+    if (age < maxAgeMs) {
+      return { skipped: true, lastRunAt: this.lastRunAt, ageMs: age };
+    }
+    if (this.isRunning) return { skipped: true, reason: 'already_running' };
+    if (Date.now() - this._lastAttemptAt < 10 * 60 * 1000) {
+      return { skipped: true, reason: 'recent_attempt', lastRunAt: this.lastRunAt };
+    }
+    return this.runScan(opts.dryRun ? { dryRun: true } : {});
+  }
+
+  /**
+   * Scheduler:
+   *  - full EOD scan at/after 16:30 IST, with all-day catch-up if today is missing
+   *  - full morning catch-up if the overnight process missed a run
+   *  - 4H intraday refresh of the full universe during market hours
+   *  - freshness restore from Redis so restarts do not reset the clock
    */
   startScheduler() {
     console.log('[Orchestrator] Scheduler started');
+    this.restoreLastRun().catch(() => {});
 
-    // Check every minute whether a scan is due
     this.schedulerRef = setInterval(async () => {
-      const nowUTC  = new Date();
-      const nowIST  = new Date(nowUTC.getTime() + IST_OFFSET_MS);
-      const hh      = nowIST.getUTCHours();
-      const mm      = nowIST.getUTCMinutes();
-      const timeMin = hh * 60 + mm;
+      const nowIST  = new Date(Date.now() + IST_OFFSET_MS);
+      const timeMin = nowIST.getUTCHours() * 60 + nowIST.getUTCMinutes();
+      const today   = nowIST.toISOString().slice(0, 10);
+      const isWeekday = nowIST.getUTCDay() >= 1 && nowIST.getUTCDay() <= 5;
+      if (!isWeekday) return;
 
-      const EOD_TIME     = 16 * 60 + 30; // 16:30 IST
-      const MARKET_OPEN  = 9  * 60 + 15; // 09:15 IST
-      const MARKET_CLOSE = 15 * 60 + 30; // 15:30 IST
+      const EOD_TIME     = 16 * 60 + 30;
+      const MARKET_OPEN  = 9  * 60 + 15;
+      const MARKET_CLOSE = 15 * 60 + 30;
 
-      const inMarketHours = timeMin >= MARKET_OPEN && timeMin <= MARKET_CLOSE;
-      const isEOD         = timeMin >= EOD_TIME && timeMin < EOD_TIME + 2; // 2-min window
+      const inMarketHours = timeMin >= MARKET_OPEN && timeMin < MARKET_CLOSE;
+      const lastRunIst = this.lastRunAt
+        ? new Date(this.lastRunAt + IST_OFFSET_MS)
+        : null;
+      const lastDate = lastRunIst ? lastRunIst.toISOString().slice(0, 10) : null;
+      const lastRunMin = lastRunIst
+        ? lastRunIst.getUTCHours() * 60 + lastRunIst.getUTCMinutes()
+        : -1;
+      const ranAfterEodToday = lastDate === today && lastRunMin >= EOD_TIME;
 
-      // EOD full scan
-      if (isEOD) {
-        const today = nowIST.toISOString().slice(0, 10);
-        if (this.lastRunAt) {
-          const lastDate = new Date(this.lastRunAt + IST_OFFSET_MS).toISOString().slice(0, 10);
-          if (lastDate === today) return; // already ran today
-        }
-        console.log('[Scheduler] EOD scan triggered');
-        this.runScan().catch(e => console.error('[Scheduler] EOD scan error:', e.message));
+      // EOD + catch-up: require a run after the close, not merely any run
+      // today. Otherwise a morning catch-up would suppress the EOD snapshot.
+      if (timeMin >= EOD_TIME && !ranAfterEodToday) {
+        this._triggerScan({}, 'EOD/catch-up full scan');
         return;
       }
 
-      // Intraday 4H fast-path: only during market hours, every 4H
+      // Morning catch-up: Render free tier may have slept through EOD.
+      if (inMarketHours && lastDate !== today) {
+        this._triggerScan({}, 'Morning catch-up full scan');
+        return;
+      }
+
+      // Intraday 4H refresh: full universe, because a partial scan would
+      // replace the whole latest snapshot with an incomplete universe.
       if (inMarketHours && this.lastRunAt) {
         const msSinceLast = Date.now() - this.lastRunAt;
         if (msSinceLast >= 4 * 3600 * 1000) {
-          console.log('[Scheduler] Intraday 4H refresh triggered');
-          this.runScan({ categoryFilter: ['LARGECAP', 'MIDCAP'] })
-              .catch(e => console.error('[Scheduler] Intraday error:', e.message));
+          this._triggerScan({}, 'Intraday 4H refresh');
         }
       }
-    }, 60 * 1000); // check every minute
+    }, 60 * 1000);
   }
 
   stopScheduler() {
@@ -610,7 +714,8 @@ class RankingOrchestrator {
       const results = await Promise.all(
         members.map(async ({ value: ticker }) => {
           const raw = await this.redis.get(REDIS_KEYS.stockRecord(ticker));
-          return raw ? JSON.parse(raw) : { ticker };
+          if (!raw) return null; // sorted-set member outlived its full record
+          try { return JSON.parse(raw); } catch { return null; }
         })
       );
 
@@ -630,15 +735,40 @@ class RankingOrchestrator {
   }
 
   async getRejects(opts = {}) {
-    // Returns cached reject reasons from Redis (for API transparency)
-    return [];  // Phase 7 implements the full reject query endpoint
+    const { category = null, limit = 100 } = opts;
+    if (!this.redis?.isReady) return [];
+    try {
+      const all = await this.redis.hGetAll(REDIS_KEYS.rejects);
+      const rows = Object.values(all)
+        .map(raw => { try { return JSON.parse(raw); } catch { return null; } })
+        .filter(Boolean)
+        .filter(r => !category || r.category === category);
+
+      rows.sort((a, b) => {
+        const sa = a.consensusScore == null ? -1 : a.consensusScore;
+        const sb = b.consensusScore == null ? -1 : b.consensusScore;
+        return sb - sa;
+      });
+      return rows.slice(0, Math.max(0, limit));
+    } catch (e) {
+      console.warn('[Query] getRejects failed:', e.message);
+      return [];
+    }
   }
 
-  getStatus() {
+  async getStatus() {
+    let lastRun = null;
+    if (this.redis?.isReady) {
+      try {
+        const raw = await this.redis.get(REDIS_KEYS.scanLatest);
+        lastRun = raw ? JSON.parse(raw) : null;
+      } catch (e) { /* non-fatal */ }
+    }
     return {
       isRunning:  this.isRunning,
-      lastRunId:  this.lastRunId,
-      lastRunAt:  this.lastRunAt,
+      lastRunId:  this.lastRunId || lastRun?.runId || null,
+      lastRunAt:  this.lastRunAt || lastRun?.completedAt || null,
+      lastRun,
       scheduled:  !!this.schedulerRef,
     };
   }

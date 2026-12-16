@@ -13,7 +13,7 @@
  *   4. Tier distribution — S/A/B/C/REJECT counts and alerts.
  *   5. False-breakout risk audit — gate integrity check (no Tier S with FB>20).
  *   6. Weight drift monitor — current weights vs baseline, alert if >±5%.
- *   7. Forward return tracking — infrastructure ready; needs 20+ days of data.
+ *   7. Forward return tracking — computed from persisted runs 20+ days apart.
  *
  * Objective function (per blueprint): maximise risk-adjusted return per unit
  * of false-breakout rate — NOT win rate.
@@ -298,24 +298,116 @@ class ValidationEngine {
     return { baseline: BASE_WEIGHTS, current, drifts, alerts };
   }
 
-  // ── Forward return tracking (infrastructure) ──────────────────────────────
+  // ── Forward return tracking ───────────────────────────────────────────────
 
   async checkForwardReturns() {
     if (!this.db) return { status: 'unavailable', note: 'DB not connected' };
     try {
-      const res = await this.db.query(`SELECT COUNT(*) FROM scan_runs`);
-      const runs = parseInt(res.rows[0].count);
-      const needed = 3; // need at least 3 runs spanning 20+ days
+      const runsRes = await this.db.query(`
+        SELECT run_id, completed_at FROM scan_runs ORDER BY completed_at DESC
+      `);
+      const runs = runsRes.rows.length;
+      const needed = 3;
       if (runs < needed) {
         return {
           status: 'insufficient_data',
           runsAvailable: runs,
           runsNeeded: needed,
-          note: `Forward return tracking needs ${needed}+ scan runs spanning 20+ trading days. Currently ${runs} run(s). Check back in ~30 days.`,
+          observations: 0,
+          note: `Forward returns need ${needed}+ persisted scan runs, with a later run 20+ days after a baseline. Currently ${runs} run(s).`,
         };
       }
-      // Future: join scan_runs → consensus_results → fetch current price → compute return
-      return { status: 'ready', runsAvailable: runs, note: 'Sufficient data. Query not yet implemented.' };
+
+      // Join each evaluated stock to the first later run of the same ticker at
+      // least 20 calendar days ahead. Uses persisted last_price, so this is a
+      // simple price return (not dividend/split adjusted) and never fabricates
+      // prices when a later observation does not exist.
+      const { rows } = await this.db.query(`
+        SELECT b.ticker,
+               b.tier,
+               b.direction,
+               b.last_price::float          AS base_price,
+               f.last_price::float          AS fwd_price,
+               b.run_id                     AS base_run,
+               f.run_id                     AS fwd_run,
+               EXTRACT(EPOCH FROM (f.completed_at - br.completed_at)) / 86400.0 AS horizon_days
+        FROM   consensus_results b
+        JOIN   scan_runs br ON br.run_id = b.run_id
+        JOIN LATERAL (
+          SELECT cr.ticker, cr.last_price, cr.run_id, sr.completed_at
+          FROM   consensus_results cr
+          JOIN   scan_runs sr ON sr.run_id = cr.run_id
+          WHERE  cr.ticker = b.ticker
+          AND    sr.completed_at >= br.completed_at + INTERVAL '20 days'
+          AND    cr.last_price > 0
+          ORDER  BY sr.completed_at ASC
+          LIMIT  1
+        ) f ON true
+        WHERE b.last_price > 0
+      `);
+
+      if (!rows.length) {
+        return {
+          status: 'pending',
+          runsAvailable: runs,
+          observations: 0,
+          note: 'No stock yet has a later persisted run at least 20 days after its baseline. Keep the scheduler running; this fills in automatically.',
+        };
+      }
+
+      const observations = rows.map(r => {
+        const raw = ((r.fwd_price - r.base_price) / r.base_price) * 100;
+        const directional = r.direction === 'short' ? -raw : raw;
+        return {
+          ...r,
+          raw_return_pct: Math.round(raw * 100) / 100,
+          directional_return_pct: Math.round(directional * 100) / 100,
+          horizon_days: Math.round(Number(r.horizon_days) * 10) / 10,
+        };
+      }).filter(o => o.direction === 'long' || o.direction === 'short');
+
+      if (!observations.length) {
+        return {
+          status: 'pending',
+          runsAvailable: runs,
+          observations: 0,
+          note: 'Matured rows exist but none have a directional long/short call. Forward returns wait for directional observations.',
+        };
+      }
+
+      const avg = arr => arr.length
+        ? Math.round((arr.reduce((s, v) => s + v, 0) / arr.length) * 100) / 100
+        : null;
+
+      const byTier = {};
+      for (const tier of ['S', 'A', 'B', 'C', 'REJECT']) {
+        const subset = observations.filter(o => o.tier === tier);
+        byTier[tier] = {
+          n: subset.length,
+          avgDirectionalReturn: avg(subset.map(o => o.directional_return_pct)),
+          winRatePct: subset.length
+            ? Math.round((subset.filter(o => o.directional_return_pct > 0).length / subset.length) * 100)
+            : null,
+        };
+      }
+
+      const enough = observations.length >= 20;
+      return {
+        status: enough ? 'ready' : 'insufficient_observations',
+        runsAvailable: runs,
+        observations: observations.length,
+        observationsNeeded: 20,
+        avgHorizonDays: avg(observations.map(o => o.horizon_days)),
+        avgDirectionalReturn: avg(observations.map(o => o.directional_return_pct)),
+        winRatePct: Math.round(
+          (observations.filter(o => o.directional_return_pct > 0).length / observations.length) * 100
+        ),
+        byTier,
+        sample: observations.slice(0, 10),
+        note: enough
+          ? 'Simple 20+ day price return by direction. Not dividend/split adjusted; treat as a sanity check, not investment performance.'
+          : `Only ${observations.length} matured observation(s); 20+ needed for a stable read.`,
+      };
     } catch (e) {
       return { status: 'error', error: e.message };
     }
@@ -351,8 +443,18 @@ class ValidationEngine {
     const tierStats = this.checkTierDistribution(run, rows);
     const fbRisk = this.checkFBRiskGates(rows);
 
+    const runAgeHours = Math.max(0, Math.round((Date.now() - new Date(run.completed_at).getTime()) / 36e5));
+    const dataFreshness = {
+      runAgeHours,
+      stale: runAgeHours > 48,
+      source: 'latest persisted scan_runs row',
+    };
+
     // Aggregate all alerts
     const allAlerts = [
+      ...(dataFreshness.stale
+        ? [`Latest persisted scan is ${runAgeHours}h old — this report describes that run, not current market conditions.`]
+        : []),
       ...correlations.alerts,
       ...distributions.alerts,
       ...directionStats.alerts,
@@ -383,6 +485,7 @@ class ValidationEngine {
       runAt:            run.completed_at,
       universeSize:     run.universe_size || rows.length,
       stocksEvaluated:  rows.length,
+      dataFreshness,
 
       correlations,
       distributions,
@@ -397,7 +500,7 @@ class ValidationEngine {
         'Independence threshold: r > 0.75 = correlated engines (consensus double-counts).',
         'Objective: maximise risk-adjusted return per unit of false-breakout rate — not win rate.',
         'Walk-forward weight optimisation: run quarterly, constrain weights to ±5% of prior.',
-        'Forward return tracking activates after 3+ scan runs spanning 20+ trading days.',
+        'Forward return tracking uses persisted prices from runs 20+ days apart; it fills in as the scheduler accumulates history.',
       ],
       generatedAt: new Date().toISOString(),
     };

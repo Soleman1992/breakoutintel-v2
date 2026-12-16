@@ -6,10 +6,11 @@
  *   Tier 2 — Verified public RSS feeds (headline+snippet+link only, never full text)
  *             Moneycontrol, Economic Times Markets, LiveMint Markets
  *
- * AI scoring:
- *   Real Claude API call per qualifying item (via @anthropic-ai/sdk)
- *   Skips 'General' category — saves ~60-80% API cost
- *   All suggested stocks validated against UNIVERSE before storage
+ * Scoring:
+ *   Claude API for qualifying categories when ANTHROPIC_API_KEY is present.
+ *   Deterministic rules-v1 fallback for 'General' items, missing keys, and
+ *   Claude failures. Rules output is labelled rules-v1, never passed off as AI.
+ *   All suggested stocks validated against UNIVERSE before storage.
  *
  * Dedup: SHA-256 content_hash (source + normalised title) — DB UNIQUE constraint
  * Cache: Redis news:* namespace, isolated from scanner's keys
@@ -21,6 +22,7 @@ const crypto    = require('crypto');
 const Anthropic = require('@anthropic-ai/sdk');
 const { XMLParser } = require('fast-xml-parser');
 const { UNIVERSE, SECTORS } = require('./universe');
+const newsScoringRules = require('./newsScoringRules');
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -259,9 +261,17 @@ class NewsIntelligenceService {
 
   // ── Claude AI scoring ─────────────────────────────────────────────────────
 
+  _ruleScore(item) {
+    return newsScoringRules.score(item, {
+      sectors: SECTORS,
+      universeSymbols: UNIVERSE_SYMBOLS,
+    });
+  }
+
   async _scoreItem(item) {
-    if (!this.claude) return null;
-    if (!SCOREABLE_CATEGORIES.has(item.category)) return null; // cost gate
+    // Rules are the guaranteed path: no key, General items, or any Claude error.
+    if (!this.claude) return this._ruleScore(item);
+    if (!SCOREABLE_CATEGORIES.has(item.category)) return this._ruleScore(item); // cost gate
 
     const prompt = `You are a senior Indian equity market analyst. Analyse the following market news item and return ONLY a valid JSON object — no preamble, no explanation, no markdown.
 
@@ -282,12 +292,13 @@ Return this exact JSON shape (all fields required):
   "why_it_matters": "<1-2 sentences for an Indian equity swing trader>",
   "trading_implication": "<1-2 sentences: what action or watch this implies>",
   "affected_sectors": [<sector names from this list only: ${SECTORS.join(', ')}>],
-  "affected_stocks": [<NSE symbols WITHOUT .NS suffix, from this exact universe only: ${Array.from(UNIVERSE_SYMBOLS).slice(0, 100).join(', ')} ... (346 total). Return ONLY symbols you are certain are relevant. If unsure, return [].>]
+  "affected_stocks": [<NSE symbols WITHOUT .NS suffix, from this exact universe only: ${Array.from(UNIVERSE_SYMBOLS).slice(0, 100).join(', ')} ... (${UNIVERSE_SYMBOLS.size} total). Return ONLY symbols you are certain are relevant. If unsure, return [].>]
 }`;
 
     try {
+      const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
       const response = await this.claude.messages.create({
-        model:      'claude-sonnet-4-6',
+        model,
         max_tokens: 600,
         messages:   [{ role: 'user', content: prompt }],
       });
@@ -311,23 +322,24 @@ Return this exact JSON shape (all fields required):
         affected_stocks:     (Array.isArray(parsed.affected_stocks) ? parsed.affected_stocks : [])
                                .map(s => s.toUpperCase().replace(/\.NS$/, ''))
                                .filter(s => UNIVERSE_SYMBOLS.has(s)),
-        ai_model:            'claude-sonnet-4-6',
+        ai_model:            model,
       };
     } catch (e) {
-      console.warn(`[News] Claude scoring error: ${e.message}`);
-      return null;
+      console.warn(`[News] Claude scoring error — using rules fallback: ${e.message}`);
+      return this._ruleScore(item);
     }
   }
 
-  async _scoreUnscored(limit = 20) {
-    if (!this.db || !this.claude) return 0;
+  async _scoreUnscored(limit = 200) {
+    if (!this.db) return 0;
     let scored = 0;
     try {
+      // No category filter: General items now get the rules fallback. Without
+      // a Claude key this batch is 200 so the existing backlog drains quickly.
       const { rows } = await this.db.query(`
         SELECT id, source, title, summary, company_name, symbol, category
         FROM   news_items
         WHERE  ai_scored_at IS NULL
-        AND    category != 'General'
         ORDER  BY fetched_at DESC
         LIMIT  $1
       `, [limit]);
@@ -379,6 +391,26 @@ Return this exact JSON shape (all fields required):
     return scored;
   }
 
+  /**
+   * Drain the entire unscored backlog in bounded batches.
+   * Used by scripts/backfillNewsScores.js — safe to run repeatedly/idempotently.
+   */
+  async backfillScores({ batchSize = 200, maxBatches = 100, onProgress = null } = {}) {
+    let total = 0;
+    for (let i = 0; i < maxBatches; i++) {
+      const scored = await this._scoreUnscored(batchSize);
+      total += scored;
+      if (typeof onProgress === 'function') onProgress({ batch: i + 1, scored, total });
+      if (scored === 0) break;
+    }
+    if (total > 0) {
+      for (const k of ['list', 'breaking', 'high_impact', 'stats', 'trending']) {
+        await this._del(k);
+      }
+    }
+    return total;
+  }
+
   // ── Full refresh cycle (called by worker) ─────────────────────────────────
 
   async refresh() {
@@ -403,9 +435,11 @@ Return this exact JSON shape (all fields required):
         console.log(`[News] ${feed.name}: ${rssItems.length} fetched, ${rssNew} new`);
       }
 
-      // 3. Score unscored qualifying items — 10 per cycle on free tier to control API cost
-      const scoredCount = await this._scoreUnscored(10);
-      console.log(`[News] Scored ${scoredCount} items`);
+      // 3. Score unscored items. With Claude: 10/cycle to control cost.
+      // Without Claude: 200/cycle with the rules fallback to drain the backlog.
+      const scoreBatch  = this.claude ? 10 : 200;
+      const scoredCount = await this._scoreUnscored(scoreBatch);
+      console.log(`[News] Scored ${scoredCount} items (${this.claude ? 'claude+rules' : 'rules-v1'})`);
 
       // 4. Bust cached query results so next request gets fresh data
       const cacheKeys = ['list', 'breaking', 'high_impact', 'stats', 'trending'];
@@ -622,6 +656,9 @@ Return this exact JSON shape (all fields required):
         SELECT
           COUNT(*)                                                       AS total_items,
           COUNT(*) FILTER (WHERE ai_scored_at IS NOT NULL)               AS scored_items,
+          COUNT(*) FILTER (WHERE ai_scored_at IS NULL)                   AS unscored_items,
+          COUNT(*) FILTER (WHERE ai_model = 'rules-v1')                  AS rules_scored_items,
+          COUNT(*) FILTER (WHERE ai_model IS NOT NULL AND ai_model != 'rules-v1') AS ai_scored_items,
           COUNT(*) FILTER (WHERE impact_score >= 80)                     AS high_impact_count,
           COUNT(*) FILTER (WHERE sentiment = 'Bullish')                  AS bullish_count,
           COUNT(*) FILTER (WHERE sentiment = 'Bearish')                  AS bearish_count,
@@ -634,6 +671,12 @@ Return this exact JSON shape (all fields required):
       const result = { ok: true, data: {
         total:      parseInt(row.total_items),
         scored:     parseInt(row.scored_items),
+        unscored:   parseInt(row.unscored_items),
+        scoring: {
+          rules: parseInt(row.rules_scored_items),
+          ai:    parseInt(row.ai_scored_items),
+          mode:  this.claude ? 'claude-with-rules-fallback' : 'rules-only',
+        },
         highImpact: parseInt(row.high_impact_count),
         sentiment:  {
           bullish: parseInt(row.bullish_count),

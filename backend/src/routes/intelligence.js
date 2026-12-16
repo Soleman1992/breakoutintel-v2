@@ -1,16 +1,11 @@
 // ── Intelligence Routes — Phase 5 ────────────────────────────────────────────
-// Mounted at /portfolio/intelligence in index.js
-// All endpoints require x-user-id header.
+// Mounted at /portfolio/intelligence in index.js. requirePortfolioAuth on the
+// /portfolio mount verifies the Holdings JWT and sets req.userId.
 
 const express = require('express');
 
-function userGuard(req, res) {
-  const userId = req.headers['x-user-id'];
-  if (!userId) {
-    res.status(400).json({ ok: false, error: 'x-user-id header required' });
-    return null;
-  }
-  return userId;
+function userGuard(req) {
+  return req.userId || null;
 }
 
 function serviceGuard(intelligence, res) {

@@ -12,8 +12,14 @@
 //     avg_buy_price does NOT change for remaining shares
 //
 // Phase 4: cap_category stored at buy time from UNIVERSE_MAP
+// Phase 2 (plan): when CHARGE_MODEL_ENABLED=true, India charges are computed
+// per trade (charges.js), buy-side charges accumulate in
+// positions.charges_buy_total and are allocated proportionally on partial
+// sells. realized_pnl stays gross; realized_pnl_net = gross − buy-charge
+// allocation − sell charges. With the flag off all new columns stay NULL.
 
 const { UNIVERSE_MAP } = require('./universe');
+const charges = require('./charges');
 
 function resolveCap(symbol, exchange) {
   const suffix = (exchange || 'NSE').toUpperCase() === 'BSE' ? '.BO' : '.NS';
@@ -41,6 +47,7 @@ class TransactionService {
       stop_loss     = null,
       target        = null,
       notes         = null,
+      product       = 'delivery',
     } = data;
 
     if (!symbol || !quantity || !price) {
@@ -54,13 +61,18 @@ class TransactionService {
     const qty  = Number(quantity);
     const px   = Number(price);
 
+    const buyCharges = charges.chargesEnabled()
+      ? charges.computeCharges({ side: 'buy', product, exchange: exch, quantity: qty, price: px })
+      : null;
+    const buyChargeTotal = buyCharges ? buyCharges.total : null;
+
     const client = await this.db.connect();
     try {
       await client.query('BEGIN');
 
       // Check for existing open/partial position on this symbol
       const existing = await client.query(
-        `SELECT id, quantity, average_buy_price, status
+        `SELECT id, quantity, average_buy_price, status, charges_buy_total
            FROM positions
           WHERE user_id = $1
             AND symbol  = $2
@@ -87,10 +99,11 @@ class TransactionService {
                   average_buy_price = $2,
                   status            = 'open',
                   stop_loss         = COALESCE($3, stop_loss),
-                  target            = COALESCE($4, target)
-            WHERE id = $5
+                  target            = COALESCE($4, target),
+                  charges_buy_total = COALESCE(charges_buy_total, 0) + COALESCE($5, 0)
+            WHERE id = $6
             RETURNING *`,
-          [newQty, newAvg, stop_loss, target, pos.id]
+          [newQty, newAvg, stop_loss, target, buyChargeTotal, pos.id]
         );
         position = updated.rows[0];
       } else {
@@ -99,11 +112,13 @@ class TransactionService {
         const inserted = await client.query(
           `INSERT INTO positions
              (user_id, symbol, exchange, company_name, sector, industry,
-              cap_category, quantity, average_buy_price, buy_date, stop_loss, target, notes, status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'open')
+              cap_category, quantity, average_buy_price, buy_date, stop_loss, target, notes, status,
+              charges_buy_total)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'open',$14)
            RETURNING *`,
           [userId, sym, exch, company_name, sector, industry,
-           cap_category, qty, px, buy_date, stop_loss, target, notes]
+           cap_category, qty, px, buy_date, stop_loss, target, notes,
+           buyChargeTotal]
         );
         position = inserted.rows[0];
       }
@@ -113,11 +128,15 @@ class TransactionService {
         `INSERT INTO trade_history
            (user_id, position_id, symbol, exchange, company_name,
             action, transaction_type, quantity, price, total_value,
-            notes, executed_at)
-         VALUES ($1,$2,$3,$4,$5,'BUY',$6,$7,$8,$9,$10,NOW())
+            notes, charges_total, charges_breakdown, net_value, product, executed_at)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW())
          RETURNING *`,
         [userId, position.id, sym, exch, company_name,
-         transactionType, qty, px, qty * px, notes]
+         transactionType, qty, px, qty * px, notes,
+         buyChargeTotal,
+         buyCharges || null,
+         buyCharges ? charges.round2(qty * px + buyCharges.total) : null,
+         buyCharges ? buyCharges.product : null]
       );
 
       await client.query('COMMIT');
@@ -139,7 +158,8 @@ class TransactionService {
       position_id,
       quantity,
       price,
-      notes = null,
+      notes   = null,
+      product = 'delivery',
     } = data;
 
     if (!position_id || !quantity || !price) {
@@ -178,7 +198,7 @@ class TransactionService {
         );
       }
 
-      // ── Average Cost Method: realized P&L ──────────────────────────────
+      // ── Average Cost Method: realized P&L (gross) ──────────────────────
       const realizedPnl    = (px - avgCost) * qty;
       const holdingDays    = Math.floor(
         (Date.now() - new Date(pos.buy_date).getTime()) / 86400000
@@ -186,6 +206,35 @@ class TransactionService {
       const remainingQty   = currentQty - qty;
       const isFull         = remainingQty === 0;
       const transactionType = isFull ? 'SELL' : 'PARTIAL_SELL';
+
+      // ── Charge model (only when enabled) ──────────────────────────────
+      // Buy-side charges accumulated on the position are allocated in
+      // proportion to the shares sold; remaining charges stay with the
+      // remaining shares. Allocation is maintained even when the flag is
+      // off so toggling it never double-counts past buys.
+      const prevBuyCharges = pos.charges_buy_total != null
+        ? Number(pos.charges_buy_total)
+        : null;
+      const buyChargeAlloc = prevBuyCharges != null
+        ? charges.allocateBuyCharges(prevBuyCharges, qty, currentQty)
+        : 0;
+      const newBuyCharges = prevBuyCharges != null
+        ? (isFull ? 0 : charges.round2(Math.max(0, prevBuyCharges - buyChargeAlloc)))
+        : null;
+
+      const sellCalc = charges.chargesEnabled()
+        ? charges.computeCharges({ side: 'sell', product, exchange: pos.exchange, quantity: qty, price: px })
+        : null;
+      const netRealizedPnl = sellCalc
+        ? charges.netSellPnl({
+            grossPnl: realizedPnl,
+            sellCharges: sellCalc.total,
+            buyChargeAllocation: buyChargeAlloc,
+          })
+        : null;
+      const newRealizedNet = netRealizedPnl != null
+        ? charges.round2((Number(pos.realized_pnl_net) || 0) + netRealizedPnl)
+        : (pos.realized_pnl_net != null ? Number(pos.realized_pnl_net) : null);
 
       // ── Update position ────────────────────────────────────────────────
       let updatedPos;
@@ -208,26 +257,30 @@ class TransactionService {
 
         const res = await client.query(
           `UPDATE positions
-              SET quantity     = 0,
-                  status       = 'closed',
-                  realized_pnl = realized_pnl + $1,
-                  closed_at    = NOW(),
-                  exit_price   = $2
-            WHERE id = $3
+              SET quantity          = 0,
+                  status            = 'closed',
+                  realized_pnl      = realized_pnl + $1,
+                  realized_pnl_net  = $3,
+                  charges_buy_total = $4,
+                  closed_at         = NOW(),
+                  exit_price        = $2
+            WHERE id = $5
             RETURNING *`,
-          [realizedPnl, weightedExitPrice, position_id]
+          [realizedPnl, weightedExitPrice, newRealizedNet, newBuyCharges, position_id]
         );
         updatedPos = res.rows[0];
       } else {
         // Partial exit — avg_buy_price unchanged
         const res = await client.query(
           `UPDATE positions
-              SET quantity     = $1,
-                  status       = 'partial',
-                  realized_pnl = realized_pnl + $2
-            WHERE id = $3
+              SET quantity          = $1,
+                  status            = 'partial',
+                  realized_pnl      = realized_pnl + $2,
+                  realized_pnl_net  = $3,
+                  charges_buy_total = $4
+            WHERE id = $5
             RETURNING *`,
-          [remainingQty, realizedPnl, position_id]
+          [remainingQty, realizedPnl, newRealizedNet, newBuyCharges, position_id]
         );
         updatedPos = res.rows[0];
       }
@@ -239,10 +292,12 @@ class TransactionService {
         `INSERT INTO trade_history
            (user_id, position_id, symbol, exchange, company_name,
             action, transaction_type, quantity, price, total_value,
-            pnl, pnl_pct, holding_days, notes, executed_at)
+            pnl, pnl_pct, holding_days, notes,
+            charges_total, charges_breakdown, net_pnl, net_value, product, executed_at)
          VALUES ($1,$2,$3,$4,$5,
                  $6,$7,$8,$9,$10,
-                 $11,$12,$13,$14,NOW())
+                 $11,$12,$13,$14,
+                 $15,$16,$17,$18,$19,NOW())
          RETURNING *`,
         [
           userId, position_id,
@@ -252,6 +307,11 @@ class TransactionService {
           qty, px, qty * px,
           realizedPnl, pnlPct, holdingDays,
           notes,
+          sellCalc ? sellCalc.total : null,
+          sellCalc || null,
+          netRealizedPnl,
+          sellCalc ? charges.round2(qty * px - sellCalc.total) : null,
+          sellCalc ? sellCalc.product : null,
         ]
       );
 

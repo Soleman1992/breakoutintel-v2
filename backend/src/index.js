@@ -2,10 +2,12 @@ require('dotenv').config();
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
 const cors = require('cors');
 const helmet = require('helmet');
 const compression = require('compression');
 const rateLimit = require('express-rate-limit');
+const jobHealth = require('./services/jobHealth');
 
 const app = express();
 const server = http.createServer(app);
@@ -28,19 +30,82 @@ let newsIntelligence = null;
 let rankingOrch  = null;
 let validationEng = null;
 let alertsEngine  = null;
+let barSync = null;            // EOD OHLCV refresh (symbol_bars)
+let holdingsAuthed = false;   // Holdings module auth gate (PR-0)
+let brokerHoldings = null;    // Holdings Intelligence service (PR-1a)
+let holdingsAnalytics = null; // Holdings allocation / risk / health (PR-1b)
+let holdingsResearch  = null; // Holdings per-stock research — deterministic (PR-1c)
+let holdingsAssistant = null; // Holdings Q&A — deterministic (PR-1c)
 
 // ── Middleware ────────────────────────────────────────────────────────────────
-app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
-app.use(compression());
-app.use(cors({ origin: '*', credentials: true }));
-app.use(express.json({ limit: '1mb' }));
-app.use(rateLimit({ windowMs: 60000, max: 200, standardHeaders: true, legacyHeaders: false }));
+// Render terminates TLS and forwards the client address in X-Forwarded-For.
+// Without trust proxy the rate limiter keys every request to the proxy IP, so
+// one client can exhaust the shared budget for everyone.
+app.set('trust proxy', 1);
 
-// ── Serve V2 Dashboard (index.html at repo root) ──────────────────────────────
-// File structure: repo-root/index.html, repo-root/backend/src/index.js
-// So we go 3 levels up from src/ to reach repo root
-const REPO_ROOT = path.join(__dirname, '..', '..');  // backend/src -> backend -> repo-root
-app.use(express.static(REPO_ROOT));
+// ── CSP ───────────────────────────────────────────────────────────────────────
+// Inline <style>/<script> blocks now live in /assets/styles.css and
+// /assets/app.js. The remaining debt is inline event handlers and style="..."
+// attributes (160+ generated across the dashboard), which is why 'unsafe-inline'
+// stays in script-src/style-src for now. CSP_ENFORCE=true flips the header from
+// report-only to enforcing; the other directives (object-src, base-uri,
+// frame-ancestors, form-action) then actually block injected markup.
+const CSP_ENFORCE = String(process.env.CSP_ENFORCE || '').toLowerCase() === 'true';
+
+app.use(helmet({
+  contentSecurityPolicy: {
+    reportOnly: !CSP_ENFORCE,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'", 'https://cdn.jsdelivr.net'],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://cdn.jsdelivr.net'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+      imgSrc: ["'self'", 'data:', 'https:'],
+      connectSrc: ["'self'", 'wss:', 'https:'],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'none'"],
+      formAction: ["'self'"],
+    },
+  },
+  crossOriginEmbedderPolicy: false,
+}));
+app.use(compression());
+
+// Same-origin dashboard needs no CORS. Only origins explicitly listed in
+// CORS_ORIGIN (comma-separated) may make browser cross-origin calls; an unset
+// value denies cross-origin access instead of allowing every site.
+const corsOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);                 // same-origin / curl
+    if (corsOrigins.includes(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: corsOrigins.length > 0,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+}));
+app.use(express.json({ limit: '1mb' }));
+
+const globalLimiter = rateLimit({ windowMs: 60000, max: 200, standardHeaders: true, legacyHeaders: false });
+const aiLimiter     = rateLimit({ windowMs: 60000, max: 6,   standardHeaders: true, legacyHeaders: false });
+app.use(globalLimiter);
+
+// ── Static assets — never the repository ─────────────────────────────────────
+// The dashboard is a single file at the repo root. The old
+// express.static(REPO_ROOT) exposed backend source, schema.sql, migrations and
+// repo listings. Only the dashboard and an explicit public/ folder are
+// reachable now; every other path is a hard 404.
+const INDEX_HTML = path.join(__dirname, '..', '..', 'index.html');
+const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
+app.get('/', (req, res) => res.sendFile(INDEX_HTML));
+app.get('/index.html', (req, res) => res.redirect(301, '/'));
+app.get('/favicon.ico', (req, res) => res.status(204).end());
+app.use('/assets', express.static(PUBLIC_DIR, { dotfiles: 'deny', index: false }));
 
 // ── List query helper: pagination + search + sort for scanner/market arrays ──
 // Query params supported on all list-returning endpoints:
@@ -90,18 +155,139 @@ function applyListParams(data, req) {
   };
 }
 
+// ── Cron authentication — timing-safe, shared by all /cron/* routes ──────────
+function verifyCronRequest(req) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return { configured: false, ok: false };
+  const header = req.get('authorization') || '';
+  const provided = header.startsWith('Bearer ') ? header.slice(7)
+                 : (req.get('x-cron-secret') || '');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const secretBuf   = Buffer.from(secret, 'utf8');
+  const ok = providedBuf.length === secretBuf.length &&
+             crypto.timingSafeEqual(providedBuf, secretBuf);
+  return { configured: true, ok };
+}
+
 // ── Health Check — Render pings this to confirm deploy success ────────────────
+// Feature flags are booleans only; no token, secret or chat id is exposed.
+function featureFlags() {
+  return {
+    chargeModel: require('./services/charges').chargesEnabled(),
+    signalOutcomes: require('./services/signalPerformance').enabled(),
+    telegramDigest: require('./services/telegramNotifier').enabled(),
+    riskTools: require('./services/riskSizing').enabled(),
+    barSync: !!barSync,
+  };
+}
+
 app.get('/health', (req, res) => {
+  const redis = redisClient
+    ? (redisClient.isReady ? 'connected' : 'disconnected')
+    : 'not_configured';
+  const database = db ? 'connected' : 'not_configured';
+  const marketState = market ? 'ready' : 'initializing';
+  const rankings = rankingOrch
+    ? (rankingOrch.isRunning ? 'scanning' : 'ready')
+    : 'initializing';
+
+  // Real data ages — "ready" alone hid months-old snapshots before. These are
+  // the in-process truth; consumers can alert on age without extra DB access.
+  const rankingsAt = rankingOrch?.lastRunAt || null;
+  const scannerAtRaw = scanner?.lastMeta?.lastScanAt || null;
+  const scannerAt = scannerAtRaw ? Date.parse(scannerAtRaw) : null;
+  const ageOf = (t) => (Number.isFinite(t) ? Date.now() - t : null);
+
+  // A job that has never run is reported as "never", not as fresh.
+  const jobSummary = jobHealth.summarize({
+    ...(scanner ? { scanner: { lastAt: scannerAt, lastScanAt: scannerAtRaw } } : {}),
+    ...(rankingOrch ? { rankings: { lastAt: rankingsAt } } : {}),
+    ...(barSync ? { barSync: { lastAt: barSync.lastRunAt } } : {}),
+  });
+  const degraded = redis !== 'connected' || database !== 'connected' ||
+                   marketState !== 'ready' || jobSummary.warnings.length > 0;
+
+  // Always 200 so a degraded dependency does not make Render kill a service
+  // that can still serve cached/REST data. The status field tells the truth.
   res.json({
-    status: 'ok',
+    status: degraded ? 'degraded' : 'ok',
     service: 'breakoutintel-v2',
     version: '2.0.0',
     timestamp: new Date().toISOString(),
     port: PORT,
-    redis: redisClient?.isReady ? 'connected' : 'not configured',
-    database: db ? 'connected' : 'not configured',
-    market: market ? 'ready' : 'initializing',
+    redis,
+    database,
+    market: marketState,
+    rankings,
+    features: featureFlags(),
+    warnings: jobSummary.warnings,
+    jobs: jobSummary.jobs,
+    dataAges: {
+      rankingsLastRunAt: rankingsAt,
+      rankingsAgeMs: ageOf(rankingsAt),
+      scannerLastScanAt: scannerAtRaw,
+      scannerAgeMs: ageOf(scannerAt),
+      barSyncLastRunAt: barSync?.lastRunAt || null,
+      barSyncAgeMs: ageOf(barSync?.lastRunAt || null),
+    },
   });
+});
+
+// ── Job Status — one place to see whether background work is actually alive ───
+// Unauthenticated like /rankings/status: timestamps/counts only, no secrets.
+app.get('/jobs/status', async (req, res) => {
+  try {
+    const now = Date.now();
+    const scannerAtRaw = scanner?.lastMeta?.lastScanAt || null;
+
+    const jobs = {
+      ...(scanner ? {
+        scanner: {
+          lastAt: scannerAtRaw ? Date.parse(scannerAtRaw) : null,
+          lastScanAt: scannerAtRaw,
+          running: !!scanner.isRunning,
+          scanned: scanner.lastMeta?.totalScanned ?? null,
+          matches: scanner.lastMeta?.totalMatches ?? null,
+        },
+      } : {}),
+      ...(rankingOrch ? {
+        rankings: {
+          lastAt: rankingOrch.lastRunAt || null,
+          running: !!rankingOrch.isRunning,
+          runId: rankingOrch.lastRunId || null,
+          scheduled: !!rankingOrch.schedulerRef,
+        },
+      } : {}),
+      ...(barSync ? {
+        barSync: {
+          lastAt: barSync.lastRunAt || null,
+          running: !!barSync.isRunning,
+          lastRun: barSync.lastRun || null,
+        },
+      } : {}),
+    };
+
+    const summary = jobHealth.summarize(jobs, { now });
+
+    let barsTable = null;
+    if (market?.barStore) {
+      try { barsTable = await market.barStore.freshness(); }
+      catch (e) { barsTable = { ok: false, error: e.code || 'error' }; }
+    }
+
+    res.json({
+      ok: true,
+      data: {
+        generatedAt: new Date(now).toISOString(),
+        jobs: summary.jobs,
+        warnings: summary.warnings,
+        barsTable,
+        features: featureFlags(),
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
 });
 
 // ── Market Routes ─────────────────────────────────────────────────────────────
@@ -161,12 +347,11 @@ app.get('/market/quote/:symbol', async (req, res) => {
 app.get('/scanner/results', async (req, res) => {
   try {
     if (!scanner) return res.json({ ok: true, data: [], message: 'Scanner initializing' });
-    let fullData;
-    if (redisClient?.isReady) {
-      const cached = await redisClient.get('cache:scanner').catch(() => null);
-      fullData = cached ? JSON.parse(cached) : null;
-    }
-    if (!fullData) fullData = await scanner.runScan();
+    await scanner.runScan();
+    // Single source of truth: the scanner's own results/meta cache. The old
+    // cache:scanner key was written by the 45s WebSocket loop and could disagree
+    // with scanner:results:v5.
+    const fullData = scanner.getResults();
     const { data, pagination } = applyListParams(fullData, req);
     res.json({ ok: true, data, ...pagination });
   } catch (e) {
@@ -176,8 +361,13 @@ app.get('/scanner/results', async (req, res) => {
 
 app.post('/scanner/rescan', async (req, res) => {
   try {
-    if (redisClient?.isReady) await redisClient.del('scanner:results').catch(() => {});
-    res.json({ ok: true, message: 'Rescan triggered — results at /scanner/results in ~30s' });
+    if (!scanner) return res.status(503).json({ ok: false, error: 'Scanner not ready' });
+    await scanner.invalidateCache();
+    scanner.runScan().catch(e => console.warn('[Scanner] Manual rescan error:', e.message));
+    res.json({
+      ok: true,
+      message: 'Rescan triggered — full scans currently take ~2-4 minutes; poll /scanner/results',
+    });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -267,6 +457,7 @@ app.get('/scanner/industry-leaders', async (req, res) => {
 app.get('/scanner/stats', async (req, res) => {
   try {
     if (!scanner) return res.json({ ok: true, data: null, message: 'Scanner initializing' });
+    await scanner.runScan();
     const meta = scanner.getMeta();
     res.json({ ok: true, data: meta });
   } catch (e) {
@@ -332,53 +523,40 @@ app.get('/scanner/institutional', async (req, res) => {
 
 // ── Market — Internals (A/D, 52W H/L, Volume from Yahoo Finance scanner data) ──
 // NSE API is blocked from cloud server IPs, so we derive these from the
-// scanner's last results which are fetched from Yahoo Finance (~1000 stocks).
-// No new API calls — reads scanner.lastResults which is Redis-cached.
+// scanner's full-universe breadth counters (Yahoo Finance, ~1000 stocks).
+// No extra API calls; scanner.lastMeta is Redis-cached.
 // FII/DII is genuinely unavailable without a licensed data feed.
 app.get('/market/internals', async (req, res) => {
   try {
     if (!scanner) return res.json({ ok: false, message: 'Scanner not ready', data: null });
+    await scanner.runScan();
 
     const results = scanner.lastResults || [];
     const meta    = scanner.lastMeta   || {};
+    const b       = meta.breadth;
 
-    if (!results.length) {
+    if (!b || !b.total) {
       return res.json({ ok: false, message: 'Scanner warming up — check back in ~2 minutes', data: null });
     }
-
-    let advances = 0, declines = 0, unchanged = 0;
-    let newHigh  = 0, newLow   = 0;
-    let totalVolume = 0;
-
-    results.forEach(r => {
-      // Advance / Decline (>0.05% threshold avoids noise from perfectly flat ticks)
-      if (r.chg >  0.05) advances++;
-      else if (r.chg < -0.05) declines++;
-      else unchanged++;
-
-      // Near 52W High — within 1% of year high
-      if (r.hi52w && r.cmp && r.cmp >= r.hi52w * 0.99) newHigh++;
-      // Near 52W Low — within 1% of year low
-      if (r.lo52w && r.cmp && r.cmp <= r.lo52w * 1.01) newLow++;
-
-      totalVolume += (r.curVolume || 0);
-    });
 
     res.json({
       ok:   true,
       data: {
-        advances,
-        declines,
-        unchanged,
-        newHigh,
-        newLow,
-        totalVolume,
+        advances:  b.advances,
+        declines:  b.declines,
+        unchanged: b.unchanged,
+        newHigh:   b.newHigh ?? null,
+        newLow:    b.newLow ?? null,
+        totalVolume: b.totalVolume ?? null,
         fiiNet:       null,  // requires licensed data — not available on free tier
         diiNet:       null,
-        stocksScanned: results.length,
-        lastScanAt:   meta.lastScanAt || null,
+        stocksScanned: meta.totalScanned,
+        breadthTotal:  b.total,
+        coveragePct:   b.coveragePct,
+        signalSample:  results.length,
+        lastScanAt:    meta.lastScanAt || null,
       },
-      source: 'Yahoo Finance · scanner universe (~1000 stocks)',
+      source: 'Yahoo Finance · full scanner universe',
     });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -405,6 +583,7 @@ app.get('/market/corporate-announcements', async (req, res) => {
 app.get('/market/breadth', async (req, res) => {
   try {
     if (!scanner) return res.json({ ok: false, data: null, message: 'Scanner initializing' });
+    await scanner.runScan();
     const result = await scanner.getMarketBreadthData();
     res.json(result);
   } catch (e) {
@@ -425,9 +604,64 @@ app.get('/market/health', async (req, res) => {
   }
 });
 
+// ── Portfolio auth — verified Holdings JWT only ──────────────────────────────
+// Identity comes exclusively from a verified JWT (the same credential used by
+// /holdings-intel). The legacy x-user-id header is deleted so no downstream
+// handler can trust it, and a users row is provisioned for the authenticated
+// Holdings user because positions.user_id has a foreign key to users(id).
+const { verifyToken } = require('./auth/holdingsAuth');
+
+async function requirePortfolioAuth(req, res, next) {
+  delete req.headers['x-user-id'];
+
+  const [scheme, token] = (req.headers.authorization || '').split(' ');
+  if (scheme !== 'Bearer' || !token) {
+    return res.status(401).json({ ok: false, error: 'Authentication required' });
+  }
+
+  let claims;
+  try {
+    claims = verifyToken(token);
+  } catch {
+    return res.status(401).json({ ok: false, error: 'Invalid or expired token' });
+  }
+
+  if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
+
+  try {
+    const { rows } = await db.query(
+      'SELECT id, email, name, token_version FROM holdings_users WHERE id = $1',
+      [claims.sub]
+    );
+    const hu = rows[0];
+    if (!hu || hu.token_version !== claims.tv) {
+      return res.status(401).json({ ok: false, error: 'Invalid or expired token' });
+    }
+
+    // Bridge into the portfolio users table. The password marker is not a
+    // bcrypt hash, so this row can never authenticate on its own.
+    await db.query(
+      `INSERT INTO users (id, email, password, name)
+            VALUES ($1, $2, 'x-auth-bridge-no-login', $3)
+       ON CONFLICT (id) DO NOTHING`,
+      [hu.id, hu.email, hu.name || hu.email.split('@')[0]]
+    );
+
+    req.userId = hu.id;
+    return next();
+  } catch (e) {
+    if (e.code === '23505') {
+      return res.status(409).json({ ok: false, error: 'Portfolio account conflict — contact support' });
+    }
+    console.error('[PortfolioAuth] error:', e.message);
+    return res.status(503).json({ ok: false, error: 'Auth backend unavailable' });
+  }
+}
+
+app.use('/portfolio', requirePortfolioAuth);
+
 // ── Portfolio Routes — Phase 1 + Phase 2 ─────────────────────────────────────
-// user_id is taken from the x-user-id header (placeholder until auth middleware
-// is added in a later phase). If no DB, returns 503 gracefully.
+// user_id always comes from the verified JWT (req.userId). No DB => 503.
 
 // GET /portfolio/search?q=<term>
 // Primary: in-memory search against UNIVERSE (346 stocks). Zero network calls.
@@ -504,8 +738,7 @@ app.get('/portfolio/positions', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
 
     if (req.query.live === 'true') {
       const result = await portfolio.getEnrichedPositions(userId);
@@ -524,8 +757,7 @@ app.get('/portfolio/summary', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await portfolio.getPortfolioSummary(userId);
     res.json({ ok: true, data });
   } catch (e) {
@@ -537,8 +769,7 @@ app.post('/portfolio/positions', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await portfolio.addPosition(userId, req.body);
     res.status(201).json({ ok: true, data });
   } catch (e) {
@@ -550,8 +781,7 @@ app.put('/portfolio/positions/:id', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await portfolio.updatePosition(userId, req.params.id, req.body);
     res.json({ ok: true, data });
   } catch (e) {
@@ -563,8 +793,7 @@ app.delete('/portfolio/positions/:id', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await portfolio.deletePosition(userId, req.params.id);
     res.json({ ok: true, data });
   } catch (e) {
@@ -579,8 +808,7 @@ app.post('/portfolio/buy', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!transactions) return res.status(503).json({ ok: false, error: 'Transaction service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await transactions.buy(userId, req.body);
     res.status(201).json({ ok: true, data });
   } catch (e) {
@@ -593,12 +821,48 @@ app.post('/portfolio/sell', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!transactions) return res.status(503).json({ ok: false, error: 'Transaction service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await transactions.sell(userId, req.body);
     res.json({ ok: true, data });
   } catch (e) {
     res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
+// POST /portfolio/position-size — risk-based sizing calculator (Phase 3, opt-in)
+// Pure arithmetic: capital, risk %, entry, stop. No data is written.
+app.post('/portfolio/position-size', (req, res) => {
+  try {
+    const riskTools = require('./services/riskSizing');
+    if (!riskTools.enabled()) {
+      return res.json({
+        ok: true,
+        data: { enabled: false, message: 'Risk tools are disabled (set RISK_TOOLS_ENABLED=true to enable them).' },
+      });
+    }
+    try {
+      const data = riskTools.positionSize(req.body || {});
+      res.json({ ok: true, data: { enabled: true, ...data } });
+    } catch (e) {
+      if (e.code === 'INVALID_INPUT') return res.status(400).json({ ok: false, error: e.message });
+      throw e;
+    }
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// GET /portfolio/trailing-stops — ATR trail suggestions for open positions.
+// Read-only; the client must apply a suggestion via PUT /portfolio/positions/:id.
+app.get('/portfolio/trailing-stops', async (req, res) => {
+  try {
+    if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
+    if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
+    const userId = req.userId;
+    const data = await portfolio.getTrailingStopSuggestions(userId);
+    res.json({ ok: true, data });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
   }
 });
 
@@ -607,8 +871,7 @@ app.get('/portfolio/history', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await portfolio.getTradeHistory(userId);
     res.json({ ok: true, data });
   } catch (e) {
@@ -621,8 +884,7 @@ app.get('/portfolio/performance', async (req, res) => {
   try {
     if (!db) return res.status(503).json({ ok: false, error: 'Database not configured' });
     if (!portfolio) return res.status(503).json({ ok: false, error: 'Portfolio service not ready' });
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(400).json({ ok: false, error: 'x-user-id header required' });
+    const userId = req.userId;
     const data = await portfolio.getPerformance(userId);
     res.json({ ok: true, data });
   } catch (e) {
@@ -637,11 +899,7 @@ const analyticsGuard = (res) => {
   if (!analytics) return res.status(503).json({ ok: false, error: 'Analytics service not ready' });
   return null;
 };
-const userGuard = (req, res) => {
-  const userId = req.headers['x-user-id'];
-  if (!userId) { res.status(400).json({ ok: false, error: 'x-user-id header required' }); return null; }
-  return userId;
-};
+const userGuard = (req) => req.userId || null;
 
 // GET /portfolio/analytics/allocation
 // ?live=true adds unrealized P&L to sector performance and top 10 holdings
@@ -711,23 +969,32 @@ app.get('/portfolio/analytics/health', async (req, res) => {
 });
 
 // ── AI Analysis ───────────────────────────────────────────────────────────────
-app.post('/ai/analyze', async (req, res) => {
+// Authenticated, explicitly enabled, and rate-limited: this endpoint spends
+// real money per call. Disabled unless AI_ANALYZE_ENABLED === 'true'.
+app.post('/ai/analyze', requirePortfolioAuth, aiLimiter, async (req, res) => {
   try {
-    const { prompt } = req.body;
+    if (process.env.AI_ANALYZE_ENABLED !== 'true') {
+      return res.status(404).json({ ok: false, error: 'Not found' });
+    }
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     if (!prompt) return res.status(400).json({ ok: false, error: 'prompt required' });
+    if (prompt.length > 4000) {
+      return res.status(413).json({ ok: false, error: 'prompt too long (max 4000 characters)' });
+    }
     if (!process.env.ANTHROPIC_API_KEY) {
-      return res.status(400).json({ ok: false, error: 'ANTHROPIC_API_KEY not set' });
+      return res.status(503).json({ ok: false, error: 'AI service not configured' });
     }
     const Anthropic = require('@anthropic-ai/sdk');
     const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
     const msg = await client.messages.create({
-      model: 'claude-haiku-4-5-20251001',
+      model: process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001',
       max_tokens: 500,
       messages: [{ role: 'user', content: prompt }],
     });
     res.json({ ok: true, data: msg.content[0].text });
   } catch (e) {
-    res.status(500).json({ ok: false, error: e.message });
+    console.error('[AI] analyze failed:', e.message);
+    res.status(502).json({ ok: false, error: 'AI service unavailable' });
   }
 });
 
@@ -745,37 +1012,91 @@ async function start() {
     console.log('└─────────────────────────────────────────────┘');
   });
 
-  // 2. Connect Redis (optional — never blocks startup)
+  // 2. Connect Redis (optional — MUST NOT block startup)
+  //
+  // It previously did block, despite the comment. The reconnect strategy always
+  // returned a delay, so the client retried forever; on a bad credential
+  // (WRONGPASS) connect() neither resolved nor rejected, the await hung, the
+  // catch never fired, and PostgreSQL below was never reached. A wrong Redis
+  // password took the whole application down — no database, no Holdings module —
+  // while /health still cheerfully reported "ok".
+  //
+  // Now: give up after a few attempts, and cap the whole thing with a timeout so
+  // no Redis failure mode can stall the boot. Redis is a cache; losing it must
+  // degrade performance, never availability.
   if (process.env.REDIS_URL) {
     try {
       const { createClient } = require('redis');
       redisClient = createClient({
         url: process.env.REDIS_URL,
-        socket: { reconnectStrategy: (r) => Math.min(r * 500, 10000) },
+        socket: {
+          connectTimeout: 5000,
+          // Returning an Error ends the retry loop and rejects connect().
+          reconnectStrategy: (retries) =>
+            retries >= 3 ? new Error('Redis unreachable after 3 attempts') : Math.min(retries * 300, 1000),
+        },
       });
       redisClient.on('error', (e) => console.warn('[Redis]', e.message));
-      await redisClient.connect();
+
+      // Belt and braces: even a client that never settles cannot hold up boot.
+      await Promise.race([
+        redisClient.connect(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('connect timed out after 10s')), 10000)),
+      ]);
+
       console.log('[Redis] Connected ✓');
+      // Init shared NSE session manager with Redis (UA rotation + cookie cache)
+      require('./services/nseSession').init(redisClient);
     } catch (e) {
       console.warn('[Redis] Unavailable — running without cache:', e.message);
+      try { await redisClient?.destroy?.(); } catch { /* already dead */ }
       redisClient = null;
+      require('./services/nseSession').init(null);
     }
   } else {
     console.log('[Redis] No REDIS_URL set — running without cache');
+    require('./services/nseSession').init(null); // no Redis — session works without cache
   }
 
   // 3. Connect PostgreSQL (optional — never blocks startup)
   if (process.env.DATABASE_URL) {
     try {
       const { Pool } = require('pg');
+      // Managed Postgres (Supabase/Neon) needs TLS. A local Docker postgres
+      // service does not support SSL, so forcing it makes every query fail.
+      const dbHost = (() => {
+        try { return new URL(process.env.DATABASE_URL).hostname; } catch { return ''; }
+      })();
+      const localDbHost = ['localhost', '127.0.0.1', 'postgres', 'db'].includes(dbHost);
+      const useDbSSL = process.env.DATABASE_SSL === 'false'
+        ? false
+        : (process.env.DATABASE_SSL === 'true' || !localDbHost);
       db = new Pool({
         connectionString: process.env.DATABASE_URL,
-        ssl: { rejectUnauthorized: false },
-        max: 3,                      // Supabase free tier: keep 2 slots free for admin/dashboard
+        ssl: useDbSSL ? { rejectUnauthorized: false } : false,
+        max: 3,                      // free tier: keep headroom for the DB console
         idleTimeoutMillis: 30000,    // release idle connections faster (free tier courtesy)
-        connectionTimeoutMillis: 5000,
+        // Neon auto-suspends its compute when idle, and a cold start can take
+        // well over 5s. The old 5s timeout meant a sleeping database would fail
+        // the probe below, hit the catch, and set db = null for the ENTIRE life
+        // of the process — no retry, no recovery until the next deploy. That is
+        // what leaves the app running databaseless with every DB-backed route
+        // returning 503.
+        connectionTimeoutMillis: 20000,
       });
-      await db.query('SELECT 1');
+
+      // Retry the probe with backoff: the first attempt is what wakes a
+      // suspended Neon compute, so it is the one most likely to time out.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await db.query('SELECT 1');
+          break;
+        } catch (e) {
+          if (attempt === 3) throw e;
+          console.warn(`[PostgreSQL] Probe ${attempt}/3 failed (${e.message}) — retrying...`);
+          await new Promise(r => setTimeout(r, 2000 * attempt));
+        }
+      }
       console.log('[PostgreSQL] Connected ✓');
 
       // Run schema + migrations (idempotent — safe on every startup)
@@ -812,6 +1133,55 @@ async function start() {
         get: async () => null, setEx: async () => null, del: async () => null,
       }, null); // nseData injected after market services init
       console.log('[NewsIntelligence] Service ready ✓');
+
+      // ── Holdings Auth (PR-0) ───────────────────────────────────────────────
+      // Guards the /holdings-intel/* namespace. The /portfolio/* namespace is
+      // guarded separately by requirePortfolioAuth above, which verifies the
+      // same Holdings JWT and sets req.userId.
+      //
+      // Own try/catch on purpose: the enclosing catch sets db = null, so an
+      // unguarded throw here (e.g. a missing HOLDINGS_JWT_SECRET) would take
+      // down the existing portfolio, intelligence and news services with it.
+      //
+      // Fails CLOSED: if the secret is absent the router never mounts, and the
+      // guard registered before the SPA catch-all answers the whole namespace
+      // with 503. It can never become reachable-but-unauthenticated.
+      try {
+        const holdingsAuthRoutes = require('./routes/holdingsAuthRoutes');
+        app.use('/holdings-intel/auth', holdingsAuthRoutes(db));
+        holdingsAuthed = true;
+        console.log('[HoldingsAuth] Routes registered ✓');
+
+        // ── Holdings Intelligence (PR-1a) ────────────────────────────────────
+        // Broker-synced personal holdings, imported from Zerodha Console exports.
+        // Entirely separate from the scanner trade journal behind /portfolio/*.
+        // Mounted only when auth is live — the data must never be reachable
+        // without a verified identity.
+        const BrokerHoldingsService = require('./holdings/brokerHoldingsService');
+        brokerHoldings = new BrokerHoldingsService(db, null); // market injected after step 4
+
+        const HoldingsAnalyticsService = require('./holdings/holdingsAnalyticsService');
+        holdingsAnalytics = new HoldingsAnalyticsService(brokerHoldings, null); // market injected after step 4
+
+        // Research + assistant are DETERMINISTIC — no LLM, no API key, no cost.
+        const HoldingsResearchService = require('./holdings/holdingsResearchService');
+        const HoldingsAssistant       = require('./holdings/holdingsAssistant');
+        holdingsResearch  = new HoldingsResearchService(brokerHoldings, null, db);
+        holdingsAssistant = new HoldingsAssistant(brokerHoldings, holdingsAnalytics, null);
+
+        const holdingsIntelRoutes = require('./routes/holdingsIntel');
+        app.use('/holdings-intel', holdingsIntelRoutes(
+          db, brokerHoldings, holdingsAnalytics, holdingsResearch, holdingsAssistant
+        ));
+        console.log('[HoldingsIntel] Service + analytics + research + assistant registered ✓');
+      } catch (e) {
+        holdingsAuthed = false;
+        brokerHoldings = null;
+        holdingsAnalytics = null;
+        holdingsResearch  = null;
+        holdingsAssistant = null;
+        console.warn('[HoldingsAuth] Disabled (non-fatal):', e.message);
+      }
     } catch (e) {
       console.warn('[PostgreSQL] Unavailable — running without DB:', e.message);
       db = null;
@@ -836,7 +1206,7 @@ async function start() {
       isReady: false,
     };
 
-    market   = new MarketDataService(safeRedis);
+    market   = new MarketDataService(safeRedis, db);
     nseData  = new NSEDataService(safeRedis);
     scanner  = new ScannerService(safeRedis, nseData);
     // Pass existing instances — WebSocket reuses them instead of creating a second scanner
@@ -852,6 +1222,34 @@ async function start() {
     console.log('[Scanner] Breakout scanner ready ✓');
     console.log('[WebSocket] Streaming on /ws ✓');
 
+    // Give MarketDataService the scanner, so getAdvanceDecline() can read the
+    // scanner's Yahoo-priced universe instead of NSE (which blocks datacenter IPs
+    // and hung the top-bar A/D, Market Health, and Market Sentiment).
+    if (market && scanner) {
+      market.scanner = scanner;
+      console.log('[Market] Scanner injected for breadth ✓');
+    }
+
+    // ── OHLCV store sync (Phase 1) ────────────────────────────────────────────
+    // Only meaningful with PostgreSQL; reads are DB-first inside
+    // MarketDataService.fetchDailyOHLCV(). The scheduler is best-effort on
+    // Render free tier; POST /cron/bars is the reliable external trigger.
+    if (db && market?.barStore?.isEnabled()) {
+      try {
+        const BarSync = require('./services/barSync');
+        barSync = new BarSync(db, market);
+        if (process.env.BAR_SYNC_ENABLED !== 'false') {
+          barSync.startScheduler();
+        } else {
+          console.log('[BarSync] Scheduler disabled (BAR_SYNC_ENABLED=false)');
+        }
+        console.log('[BarSync] OHLCV store sync ready ✓');
+      } catch (e) {
+        console.warn('[BarSync] Failed to start (non-fatal):', e.message);
+        barSync = null;
+      }
+    }
+
     // Inject market into portfolio + analytics services
     if (portfolio) {
       portfolio.market = market;
@@ -866,6 +1264,16 @@ async function start() {
       intelligence.scanner = scanner;
       console.log('[Intelligence] Market + Scanner injected ✓');
     }
+    if (brokerHoldings) {
+      brokerHoldings.market = market;
+      console.log('[HoldingsIntel] Market service injected ✓');
+    }
+    if (holdingsAnalytics) {
+      holdingsAnalytics.market = market;
+      console.log('[HoldingsAnalytics] Market service injected ✓');
+    }
+    if (holdingsResearch)  holdingsResearch.market  = market;
+    if (holdingsAssistant) holdingsAssistant.market = market;
     if (newsIntelligence) {
       newsIntelligence.nse = nseData;
       console.log('[NewsIntelligence] NSE data service injected ✓');
@@ -893,11 +1301,17 @@ async function start() {
     rankingOrch = new RankingOrchestrator(market, db, redisClient, wss);
     rankingOrch.startScheduler();
     console.log('[RankingOrch] Consensus engine pipeline ready ✓');
-    // Initial scan deferred 120s to let server fully stabilise
+    // Initial freshness check deferred 120s to let the server stabilise. The
+    // old code always rescanned LARGECAP only, which is why production showed
+    // just 74 records. Full scan only when the last completed run is stale.
     setTimeout(() => {
       if (!rankingOrch) return;
-      console.log('[RankingOrch] Running initial scan...');
-      rankingOrch.runScan({ categoryFilter: ['LARGECAP'] })
+      console.log('[RankingOrch] Checking ranking freshness...');
+      rankingOrch.ensureFresh({ maxAgeMs: 2 * 3600 * 1000 })
+        .then(r => {
+          if (r?.skipped) console.log('[RankingOrch] Initial scan skipped:', r.reason || 'fresh');
+          else console.log('[RankingOrch] Initial scan complete');
+        })
         .catch(e => console.warn('[RankingOrch] Initial scan error:', e.message));
     }, 120_000);
     console.log('[RankingOrch] Initial scan scheduled (120s) ✓');
@@ -928,8 +1342,11 @@ async function start() {
       }
       // Fallback: fetch from DB if in-memory cache is empty (cold start)
       const hist = await alertsEngine.getHistoricalAlerts({ type: 'breakout', hours: 8 });
+      if (hist.ok === false) {
+        return res.status(500).json({ ok: false, error: hist.error || 'Alert query failed', data: [], total: 0 });
+      }
       const { data, pagination } = applyListParams(hist.data || [], req);
-      res.json({ ok: true, data, ...pagination, source: 'historical' });
+      res.json({ ok: true, data, ...pagination, total: hist.total, source: 'historical' });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
 
@@ -943,8 +1360,11 @@ async function start() {
         return res.json({ ok: true, data, ...pagination, source: 'live' });
       }
       const hist = await alertsEngine.getHistoricalAlerts({ type: 'volume', hours: 8 });
+      if (hist.ok === false) {
+        return res.status(500).json({ ok: false, error: hist.error || 'Alert query failed', data: [], total: 0 });
+      }
       const { data, pagination } = applyListParams(hist.data || [], req);
-      res.json({ ok: true, data, ...pagination, source: 'historical' });
+      res.json({ ok: true, data, ...pagination, total: hist.total, source: 'historical' });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
 
@@ -965,6 +1385,9 @@ async function start() {
       const hours  = Math.min(parseInt(req.query.hours || '24'), 72);
       const type   = req.query.type || null;
       const result = await alertsEngine.getHistoricalAlerts({ type, hours });
+      if (result.ok === false) {
+        return res.status(500).json({ ok: false, error: result.error || 'Alert query failed', data: [], total: 0 });
+      }
       const { data, pagination } = applyListParams(result.data || [], req);
       res.json({ ok: true, data, ...pagination, total: result.total });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
@@ -1012,8 +1435,20 @@ async function start() {
   // GET /rankings/status — scan state + last run metadata
   app.get('/rankings/status', async (req, res) => {
     try {
-      const status = rankingOrch?.getStatus() ?? { isRunning: false, lastRunId: null };
+      const status = rankingOrch ? await rankingOrch.getStatus()
+                                 : { isRunning: false, lastRunId: null };
       res.json({ ok: true, data: status });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+  });
+
+  // GET /rankings/rejects — rejected/failed stocks with reasons (latest run)
+  app.get('/rankings/rejects', async (req, res) => {
+    try {
+      if (!rankingOrch) return res.json({ ok: true, data: [], count: 0 });
+      const category = req.query.category?.toUpperCase() || null;
+      const limit    = Math.min(parseInt(req.query.limit || '100'), 1000);
+      const data = await rankingOrch.getRejects({ category, limit });
+      res.json({ ok: true, data, count: data.length, source: 'redis' });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
 
@@ -1032,9 +1467,8 @@ async function start() {
     try {
       if (!rankingOrch) return res.status(503).json({ ok: false, error: 'Ranking engine not ready' });
       if (rankingOrch.isRunning) return res.json({ ok: true, message: 'Scan already running' });
-      const categoryFilter = req.body?.categoryFilter || null;
-      res.json({ ok: true, message: 'Scan triggered', runningAt: new Date().toISOString() });
-      rankingOrch.runScan(categoryFilter ? { categoryFilter } : {})
+      res.json({ ok: true, message: 'Full ranking scan triggered', runningAt: new Date().toISOString() });
+      rankingOrch.runScan({})
         .catch(e => console.warn('[RankingOrch] Manual scan error:', e.message));
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
@@ -1046,6 +1480,122 @@ async function start() {
       const report = await validationEng.runValidation();
       res.json(report);
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+  });
+
+  // GET /signals/performance — forward outcomes of published consensus signals.
+  // Joins consensus_results history with symbol_bars; feature-flagged by
+  // SIGNAL_OUTCOMES_ENABLED. Pending signals are reported, never counted as 0%.
+  app.get('/signals/performance', async (req, res) => {
+    try {
+      const signalPerformance = require('./services/signalPerformance');
+      const result = await signalPerformance.getPerformance(db, {
+        days:    req.query.days,
+        horizon: req.query.horizon,
+        limit:   req.query.limit,
+        ticker:  req.query.ticker || null,
+      });
+      res.json({ ok: true, data: result });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+  });
+
+  // POST /cron/rankings — authenticated external scheduler trigger.
+  // Render free tier sleeps, so an in-process setInterval cannot be the only
+  // scheduler. Call from GitHub Actions with Bearer CRON_SECRET.
+  app.post('/cron/rankings', async (req, res) => {
+    try {
+      const auth = verifyCronRequest(req);
+      if (!auth.configured) {
+        return res.status(503).json({
+          ok: false,
+          error: 'CRON_SECRET is not configured on the server',
+        });
+      }
+      if (!auth.ok) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+      if (!rankingOrch) {
+        return res.status(503).json({ ok: false, error: 'Ranking engine not ready' });
+      }
+      if (rankingOrch.isRunning) {
+        return res.status(202).json({ ok: true, message: 'Scan already running' });
+      }
+
+      const force = req.query.force === '1' || req.query.force === 'true';
+      if (force) {
+        rankingOrch.runScan()
+          .catch(e => console.warn('[Cron] Ranking scan error:', e.message));
+        return res.status(202).json({ ok: true, message: 'Forced full ranking scan started' });
+      }
+
+      rankingOrch.ensureFresh({ maxAgeMs: parseInt(process.env.CRON_MAX_AGE_MS || String(3 * 3600 * 1000), 10) })
+        .then(r => {
+          if (r?.skipped) console.log('[Cron] Ranking scan skipped:', r.reason || 'fresh');
+        })
+        .catch(e => console.warn('[Cron] Ranking scan error:', e.message));
+
+      return res.status(202).json({ ok: true, message: 'Freshness check accepted' });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /cron/bars — authenticated OHLCV refresh (external scheduler).
+  // ?full=1 refetches 1y per symbol (repair); default fetches the last month.
+  app.post('/cron/bars', async (req, res) => {
+    try {
+      const auth = verifyCronRequest(req);
+      if (!auth.configured) {
+        return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+      }
+      if (!auth.ok) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+      if (!barSync) {
+        return res.status(503).json({ ok: false, error: 'Bar store not configured (DATABASE_URL required)' });
+      }
+      if (barSync.isRunning) {
+        return res.status(202).json({ ok: true, message: 'Bar refresh already running' });
+      }
+      const full = req.query.full === '1' || req.query.full === 'true';
+      res.status(202).json({ ok: true, message: full ? 'Full bar refresh started' : 'Bar refresh started' });
+      barSync.refresh(full ? { range: '1y' } : {})
+        .then(r => console.log('[Cron] Bar refresh:', JSON.stringify(r)))
+        .catch(e => console.warn('[Cron] Bar refresh error:', e.message));
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /cron/telegram — authenticated daily digest (opt-in).
+  // Deduped per IST day unless ?force=1. No token/chat id in the response.
+  app.post('/cron/telegram', async (req, res) => {
+    try {
+      const auth = verifyCronRequest(req);
+      if (!auth.configured) {
+        return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+      }
+      if (!auth.ok) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+
+      const telegram = require('./services/telegramNotifier');
+      const cfg = telegram.configStatus();
+      if (!cfg.enabled) {
+        return res.json({ ok: true, skipped: true, reason: 'disabled' });
+      }
+      if (!cfg.configured) {
+        return res.status(503).json({
+          ok: false,
+          error: 'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required',
+        });
+      }
+
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const result = await telegram.sendDailyDigest({ rankingOrch, db, force });
+      res.json({ ok: true, ...result });
+    } catch (e) {
+      res.status(502).json({ ok: false, error: e.message });
+    }
   });
 
   // GET /news/breaking — items with impact_score >= 80 in last 6 hours
@@ -1127,15 +1677,29 @@ async function start() {
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
 
-  // ── Catch-all + error handler — registered last so API routes take priority ─
-  app.get('*', (req, res) => {
-    const indexPath = path.join(REPO_ROOT, 'index.html');
-    res.sendFile(indexPath, (err) => {
-      if (err) {
-        console.error('[Static] index.html not found at:', indexPath);
-        res.status(200).send('<h2>BreakoutIntel API running. <a href="/health">Health</a> | <a href="/market/indices">Indices</a></h2>');
-      }
-    });
+  // ── Holdings namespace fail-closed guard (PR-0) ────────────────────────────
+  // Registered immediately before the SPA catch-all, so it can only be reached
+  // by a /holdings-intel/* request that no mounted holdings route handled.
+  //
+  // Without this, an unmounted holdings route falls through to app.get('*')
+  // below and returns index.html with a 200 — which would silently mask a
+  // misconfiguration (e.g. a missing HOLDINGS_JWT_SECRET) behind what looks
+  // like a successful response. The namespace must always answer as an API.
+  app.use('/holdings-intel', (req, res) => {
+    if (!holdingsAuthed) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Holdings module unavailable — HOLDINGS_JWT_SECRET is not configured',
+      });
+    }
+    return res.status(404).json({ ok: false, error: 'Not found' });
+  });
+
+  // ── Catch-all — explicit JSON 404, never files or source ────────────────────
+  // The dashboard uses in-page view switching, so no server-side SPA fallback is
+  // needed. Unknown paths (including old /backend/* source paths) 404 cleanly.
+  app.use((req, res) => {
+    res.status(404).json({ ok: false, error: 'Not found' });
   });
 
   app.use((err, req, res, next) => {

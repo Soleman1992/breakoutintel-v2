@@ -75,11 +75,11 @@ class WebSocketServer {
         this._safeRedis('get', 'alerts:ws:news'),
       ]);
       if (ba && ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify({ type: 'breakout_alerts', data: JSON.parse(ba), ts: Date.now() }));
+        ws.send(JSON.stringify({ type: 'breakout_alerts', data: { alerts: JSON.parse(ba) }, ts: Date.now() }));
       if (va && ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify({ type: 'volume_alerts',  data: JSON.parse(va), ts: Date.now() }));
+        ws.send(JSON.stringify({ type: 'volume_alerts',  data: { alerts: JSON.parse(va) }, ts: Date.now() }));
       if (na && ws.readyState === WebSocket.OPEN)
-        ws.send(JSON.stringify({ type: 'news_alerts',    data: JSON.parse(na), ts: Date.now() }));
+        ws.send(JSON.stringify({ type: 'news_alerts',    data: { alerts: JSON.parse(na) }, ts: Date.now() }));
     } catch {}
   }
 
@@ -91,8 +91,17 @@ class WebSocketServer {
   }
 
   _startBroadcasting() {
+    // 09:15–16:00 IST, weekdays (allows a 30-minute post-close sweep). Outside
+    // these hours the scanner/alerts loop only runs for connected clients.
+    const marketHoursIST = () => {
+      const d   = new Date(Date.now() + 5.5 * 3600 * 1000);
+      const min = d.getUTCHours() * 60 + d.getUTCMinutes();
+      return d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && min >= 555 && min <= 960;
+    };
+
     // Indices every 15s
     const idxInt = setInterval(async () => {
+      if (this.clients.size === 0) return;   // widget data only; no clients, no fetch
       try {
         const [indices, advDec, marketStatus] = await Promise.all([
           this.market.getIndices(),
@@ -107,6 +116,7 @@ class WebSocketServer {
 
     // Sectors every 30s
     const secInt = setInterval(async () => {
+      if (this.clients.size === 0) return;   // widget data only; no clients, no fetch
       try {
         const sectors = await this.market.getSectorPerformance();
         if (this.clients.size > 0) this.broadcast('sectors', { sectors });
@@ -116,9 +126,14 @@ class WebSocketServer {
     // Scanner + Breakout/Volume alerts every SCAN_INTERVAL_MS (default 45s)
     const scanInterval = parseInt(process.env.SCAN_INTERVAL_MS || '45000');
     const scanInt = setInterval(async () => {
+      // Keep alerts fresh for REST clients during market hours, but stop the
+      // 45-second full-universe scan overnight / on weekends when nobody is
+      // connected (this was the biggest source of wasted Yahoo calls).
+      if (this.clients.size === 0 && !marketHoursIST()) return;
       try {
         const stocks = await this.scanner.runScan();
-        await this._safeRedis('setEx', 'cache:scanner', 60, JSON.stringify(stocks));
+        // Do not write a second scanner cache key here. scanner:results:v5 /
+        // scanner:meta:v5 are authoritative; /scanner/results reads them.
         if (this.clients.size > 0) this.broadcast('scanner', { stocks });
 
         // Generate and broadcast breakout + volume alerts if AlertsEngine is ready
