@@ -93,6 +93,63 @@ describe('BarStore.upsertDaily', () => {
   });
 });
 
+describe('BarStore.getDailyMany', () => {
+  test('returns an empty Map without a database or with no usable symbols', async () => {
+    assert.equal((await new BarStore(null).getDailyMany(['TCS'])).size, 0);
+    const db = fakeDb(async () => ({ rows: [] }));
+    const store = new BarStore(db);
+    assert.equal((await store.getDailyMany([])).size, 0);
+    assert.equal((await store.getDailyMany(['', null, '.NS'])).size, 0);
+    assert.equal(db.calls.length, 0);
+  });
+
+  test('dedupes/normalizes symbols, caps limit and maps rows per symbol oldest→newest', async () => {
+    const db = fakeDb(async (sql, params) => {
+      assert.match(sql, /ROW_NUMBER\(\) OVER \(PARTITION BY symbol ORDER BY trade_date DESC\)/);
+      assert.match(sql, /WHERE rn <= \$2/);
+      return {
+        rows: [
+          { symbol: 'INFY', d: '2026-12-10', open: '1500', high: '1520', low: '1490', close: '1510', volume: '100' },
+          { symbol: 'RELIANCE', d: '2026-12-10', open: '2900', high: '2920', low: '2880', close: '2910', volume: null },
+          { symbol: 'RELIANCE', d: '2026-12-11', open: '2910', high: '2950', low: '2900', close: '2930', volume: '250' },
+        ],
+      };
+    });
+    const store = new BarStore(db);
+    const map = await store.getDailyMany(['reliance.ns', 'RELIANCE', 'infy', '', null], 5000);
+    assert.deepEqual(db.calls[0].params, [['RELIANCE', 'INFY'], 1000]);
+    assert.equal(map.size, 2);
+    assert.equal(map.get('INFY').length, 1);
+    assert.deepEqual(map.get('INFY')[0], {
+      t: Date.parse('2026-12-10T00:00:00Z'), o: 1500, h: 1520, l: 1490, c: 1510, v: 100,
+    });
+    assert.equal(map.get('RELIANCE').length, 2);
+    assert.equal(map.get('RELIANCE')[0].c, 2910);
+    assert.equal(map.get('RELIANCE')[0].v, 0);
+    assert.equal(map.get('RELIANCE')[1].c, 2930);
+    assert.ok(map.get('RELIANCE')[0].t < map.get('RELIANCE')[1].t);
+  });
+
+  test('passes a small limit through and omits symbols with no rows', async () => {
+    const db = fakeDb(async () => ({ rows: [] }));
+    const store = new BarStore(db);
+    const map = await store.getDailyMany(['TCS'], 2);
+    assert.equal(map.size, 0);
+    assert.deepEqual(db.calls[0].params, [['TCS'], 2]);
+  });
+
+  test('a failing bulk query returns an empty Map and opens the circuit', async () => {
+    const db = fakeDb(async () => { throw new Error('db down'); });
+    const store = new BarStore(db);
+    const first = await store.getDailyMany(['TCS']);
+    assert.equal(first.size, 0);
+    assert.equal(db.calls.length, 1);
+    const second = await store.getDailyMany(['INFY']);
+    assert.equal(second.size, 0);
+    assert.equal(db.calls.length, 1);
+  });
+});
+
 describe('BarStore.freshness', () => {
   test('reports latest date and age', async () => {
     const latest = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);

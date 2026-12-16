@@ -12,6 +12,7 @@
     "verify": "npm run check:syntax && npm test",
     "news:backfill": "node scripts/backfillNewsScores.js",
     "bars:backfill": "node scripts/backfillBars.js",
+    "fundamentals:sync": "node scripts/syncFundamentals.js",
     "holdings:create-user": "node scripts/createHoldingsUser.js",
     "db:migrate": "psql $DATABASE_URL -f src/models/schema.sql"
   },
@@ -19,6 +20,7 @@
     "@anthropic-ai/sdk": "^0.24.3",
     "axios": "^1.7.2",
     "bcryptjs": "^2.4.3",
+    "cheerio": "1.0.0",
     "compression": "^1.7.4",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",

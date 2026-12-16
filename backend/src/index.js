@@ -31,6 +31,8 @@ let rankingOrch  = null;
 let validationEng = null;
 let alertsEngine  = null;
 let barSync = null;            // EOD OHLCV refresh (symbol_bars)
+let fundamentals = null;       // Screener/Yahoo fundamentals cache service
+let scannerDirectory = null;   // 28-scanner research directory
 let holdingsAuthed = false;   // Holdings module auth gate (PR-0)
 let brokerHoldings = null;    // Holdings Intelligence service (PR-1a)
 let holdingsAnalytics = null; // Holdings allocation / risk / health (PR-1b)
@@ -1252,6 +1254,31 @@ async function start() {
       }
     }
 
+    // ── Scanner Directory (28 fundamental + swing scanners) ──────────────────
+    // Own try/catch: a failure here must not prevent the existing scanner,
+    // portfolio and consensus engines from starting. Fundamental evaluation
+    // uses only cached snapshots; swing evaluation uses stored bars.
+    try {
+      const FundamentalsService = require('./services/fundamentalsService');
+      const ScannerDirectoryService = require('./services/scannerDirectoryService');
+      fundamentals = new FundamentalsService(db);
+      scannerDirectory = new ScannerDirectoryService({
+        db,
+        market,
+        barStore: market?.barStore || null,
+        fundamentals,
+      });
+      app.use('/scanner-directory', require('./routes/scannerDirectory')(scannerDirectory));
+      console.log('[ScannerDirectory] 28 scanners + fundamentals cache ready ✓');
+      if (!db) {
+        console.warn('[ScannerDirectory] DATABASE_URL missing — cached fundamentals unavailable until configured');
+      }
+    } catch (e) {
+      console.warn('[ScannerDirectory] Failed to start (non-fatal):', e.message);
+      fundamentals = null;
+      scannerDirectory = null;
+    }
+
     // Inject market into portfolio + analytics services
     if (portfolio) {
       portfolio.market = market;
@@ -1563,6 +1590,46 @@ async function start() {
       barSync.refresh(full ? { range: '1y' } : {})
         .then(r => console.log('[Cron] Bar refresh:', JSON.stringify(r)))
         .catch(e => console.warn('[Cron] Bar refresh error:', e.message));
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /cron/fundamentals — authenticated, throttled, resumable Screener sync.
+  // Runs in the background and processes a small batch of missing/stale symbols
+  // per call. Sequential pacing can take ~40s for 8 symbols, so the HTTP call
+  // returns 202 immediately; a scheduler can call again later.
+  app.post('/cron/fundamentals', async (req, res) => {
+    try {
+      const auth = verifyCronRequest(req);
+      if (!auth.configured) {
+        return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+      }
+      if (!auth.ok) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+      if (!fundamentals) {
+        return res.status(503).json({ ok: false, error: 'Fundamentals service not configured' });
+      }
+      if (!db) {
+        return res.status(503).json({ ok: false, error: 'DATABASE_URL required to persist fundamentals' });
+      }
+      if (fundamentals.isSyncing) {
+        return res.status(202).json({ ok: true, message: 'Fundamentals sync already running', status: fundamentals.syncStatus() });
+      }
+      const limitRaw = parseInt(req.query.limit || '8', 10);
+      const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 8, 1), 25);
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const { UNIVERSE } = require('./services/universe');
+      const symbols = UNIVERSE.map(u => u.sym);
+      res.status(202).json({ ok: true, message: 'Fundamentals sync accepted', limit, force });
+      fundamentals.syncSymbols(symbols, { limit, force })
+        .then(r => console.log('[Cron] Fundamentals sync:', JSON.stringify({
+          attempted: r.attempted, stored: r.stored, failed: r.failed,
+          skippedFresh: r.skippedFresh, deferred: r.deferred,
+          rateLimited: r.rateLimited, durationMs: r.durationMs,
+        })))
+        .catch(e => console.warn('[Cron] Fundamentals sync error:', e.message));
     } catch (e) {
       res.status(500).json({ ok: false, error: e.message });
     }

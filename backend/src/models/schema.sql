@@ -203,6 +203,20 @@ CREATE OR REPLACE TRIGGER trg_positions_updated
     BEFORE UPDATE ON positions
     FOR EACH ROW EXECUTE FUNCTION update_updated_at();
 
+-- ── Fundamentals cache (Screener + Yahoo enrichment) ─────────────────────────
+-- Mirrors migration 017. `data` is the normalized snapshot; fetched_at is the
+-- upstream company-page fetch time. Missing fields stay null inside JSONB.
+CREATE TABLE IF NOT EXISTS stock_fundamentals (
+    symbol      TEXT        PRIMARY KEY,
+    data        JSONB       NOT NULL,
+    source      TEXT        NOT NULL DEFAULT 'screener.in',
+    fetched_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_fundamentals_fetched_at
+    ON stock_fundamentals (fetched_at DESC);
+
 -- ── No default users ──────────────────────────────────────────────────────────
 -- A seeded admin row (admin@breakoutintel.com / admin123) was removed on
 -- 2026-07-14. Migration 014 deletes it from existing databases. Provision

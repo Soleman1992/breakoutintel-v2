@@ -1541,7 +1541,7 @@ async function init(){
 init();
 
 // ─── VIEW SWITCHING ───────────────────────────────────────────────────────────
-var VIEWS = ['dashboard','scanner','strategies','portfolio','news','alerts-breakout','alerts-volume','alerts-news','fiidii','rankings','signal-perf','holdings'];
+var VIEWS = ['dashboard','scanner','strategies','portfolio','news','alerts-breakout','alerts-volume','alerts-news','fiidii','rankings','scanner-directory','signal-perf','holdings'];
 var activeView = 'dashboard';
 
 function switchView(view) {
@@ -1599,6 +1599,7 @@ function switchView(view) {
   if (view === 'holdings') hdRefresh(false);   // statement prices first; live is a click away
   if (view === 'portfolio') renderPortfolioView();
   if (view === 'rankings') renderRankingsView();
+  if (view === 'scanner-directory') initScannerDirectory();
   if (view === 'signal-perf') loadSignalPerformance();
 
   // Scroll main to top
@@ -4141,3 +4142,703 @@ async function loadSignalPerformance() {
   }
 }
 
+// ─── SCANNERS DIRECTORY (28 screens) ─────────────────────────────────────────
+
+var SD_DEFAULT_DISCLAIMER = 'Research and educational tool only — not investment advice. Scanner matches are mechanical screens on cached public data and can be incomplete, delayed, or wrong; verify against primary filings before acting.';
+
+var sdState = {
+  started: false,
+  meta: null,
+  defs: [],
+  summaries: {},
+  summaryAt: null,
+  summaryLoading: false,
+  summaryErr: null,
+  dirError: null,
+  loadingDir: false,
+  reloading: false,
+  filter: 'all',
+  selected: null,
+  detail: null,
+  detailLoading: false,
+  detailErr: null,
+  detailToken: 0
+};
+
+function sdFindDef(id) {
+  var defs = sdState.defs || [];
+  for (var i = 0; i < defs.length; i++) {
+    if (defs[i] && defs[i].id === id) return defs[i];
+  }
+  if (sdState.detail && sdState.detail.scanner && sdState.detail.scanner.id === id) {
+    return sdState.detail.scanner;
+  }
+  return null;
+}
+
+function sdFmtNum(v) {
+  if (v === null || v === undefined || v === '') return '—';
+  if (typeof v === 'number') {
+    if (!isFinite(v)) return String(v);
+    var abs = Math.abs(v);
+    if (abs >= 1000) return v.toLocaleString('en-IN', { maximumFractionDigits: 1 });
+    if (Number.isInteger(v)) return String(v);
+    return String(Math.round(v * 100) / 100);
+  }
+  return String(v);
+}
+
+function sdFmtTime(iso) {
+  if (!iso) return '—';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('en-IN', {
+    day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'
+  });
+}
+
+async function sdFetchJson(path, timeoutMs) {
+  var resp = await fetch(BACKEND + path, { signal: AbortSignal.timeout(timeoutMs || 30000) });
+  var json = null;
+  try { json = await resp.json(); } catch (e) { json = null; }
+  if (!resp.ok || !json || json.ok !== true) {
+    var msg = (json && json.error) || ('HTTP ' + resp.status);
+    throw new Error(msg);
+  }
+  return json.data;
+}
+
+function initScannerDirectory() {
+  if (!sdState.started) {
+    sdState.started = true;
+    sdReload();
+    return;
+  }
+  if (!(sdState.defs || []).length && !sdState.reloading && !sdState.loadingDir) {
+    sdReload();
+  }
+}
+
+function sdSetReloadDisabled(disabled) {
+  var btn = document.getElementById('sd-reload-btn');
+  if (!btn) return;
+  btn.disabled = !!disabled;
+  btn.innerHTML = disabled
+    ? '<i class="ti ti-refresh sd-spin"></i> Reloading…'
+    : '<i class="ti ti-refresh"></i> Reload';
+}
+
+async function sdReload(force) {
+  force = force === true;
+  if (sdState.reloading) return;
+  sdState.reloading = true;
+  sdSetReloadDisabled(true);
+  try {
+    var tasks = [sdLoadDirectory(force)];
+    if (sdState.selected) tasks.push(sdOpen(sdState.selected, force));
+    await Promise.all(tasks);
+  } finally {
+    sdState.reloading = false;
+    sdSetReloadDisabled(false);
+  }
+}
+
+async function sdLoadDirectory(force) {
+  if (sdState.loadingDir) return;
+  sdState.loadingDir = true;
+  try {
+    var meta = await sdFetchJson('/scanner-directory', 25000);
+    sdState.meta = meta || {};
+    sdState.defs = Array.isArray(meta.definitions) ? meta.definitions : [];
+    sdState.dirError = null;
+  } catch (e) {
+    sdState.dirError = e.message || String(e);
+  } finally {
+    sdState.loadingDir = false;
+  }
+  sdUpdateCacheChip();
+  sdUpdateBanner();
+  sdRenderList();
+  if (!sdState.dirError) sdLoadSummary(force);
+}
+
+async function sdLoadSummary(force) {
+  if (sdState.summaryLoading) return;
+  sdState.summaryLoading = true;
+  sdState.summaryErr = null;
+  sdUpdateBanner();
+  sdRenderList();
+  try {
+    var data = await sdFetchJson('/scanner-directory/summary' + (force ? '?refresh=1' : ''), 60000);
+    var byId = {};
+    (data.definitions || []).forEach(function(s) {
+      if (s && s.id) byId[s.id] = s;
+    });
+    sdState.summaries = byId;
+    sdState.summaryAt = data.generatedAt || null;
+  } catch (e) {
+    sdState.summaryErr = e.message || String(e);
+  } finally {
+    sdState.summaryLoading = false;
+    sdUpdateBanner();
+    sdRenderList();
+  }
+}
+
+function sdUpdateCacheChip() {
+  var chip = document.getElementById('sd-cache-chip');
+  if (!chip) return;
+  var meta = sdState.meta;
+  if (!meta) {
+    chip.textContent = 'Cache —';
+    chip.title = '';
+    return;
+  }
+  var fc = meta.fundamentalsCache || {};
+  var bars = meta.priceBars || {};
+  var total = meta.universeTotal || 1000;
+  var fTxt = 'Fundamentals ' + (fc.symbols || 0) + '/' + total;
+  if (fc.coveragePct != null) fTxt += ' (' + sdFmtNum(fc.coveragePct) + '%)';
+  var bTxt = bars.ok ? 'Prices ' + (bars.symbols || 0) + ' symbols' : 'Prices n/a';
+  chip.textContent = fTxt + ' · ' + bTxt;
+  var title = [];
+  if (fc.latestFetchedAt) title.push('Latest fundamental snapshot: ' + sdFmtTime(fc.latestFetchedAt));
+  if (bars.latest) title.push('Latest price bar: ' + bars.latest);
+  if (meta.generatedAt) title.push('Directory computed: ' + sdFmtTime(meta.generatedAt));
+  chip.title = title.join(' · ');
+}
+
+function sdUpdateBanner() {
+  var el = document.getElementById('sd-banner');
+  if (!el) return;
+  var meta = sdState.meta;
+  var parts = [escHtml((meta && meta.disclaimer) || SD_DEFAULT_DISCLAIMER)];
+  if (sdState.dirError) {
+    parts.push('<span style="color:var(--dn)">Directory API error: ' + escHtml(sdState.dirError) + '</span>');
+  }
+  if (sdState.summaryLoading) {
+    parts.push('Computing match counts for all 28 scanners…');
+  } else if (sdState.summaryErr) {
+    parts.push('<span style="color:var(--warn)">Summary counts unavailable: ' + escHtml(sdState.summaryErr) + '</span>');
+  }
+  if (meta) {
+    var fc = meta.fundamentalsCache || {};
+    if (!fc.available) {
+      parts.push('<span style="color:var(--warn)">Fundamentals cache unavailable' +
+        (fc.error ? ': ' + escHtml(fc.error) : '') + '.</span>');
+    } else if (!fc.symbols) {
+      parts.push('<span style="color:var(--warn)">No fundamentals snapshots cached yet — fundamental scanners will report insufficient_data until the sync job runs.</span>');
+    }
+    var bars = meta.priceBars;
+    if (bars && bars.ok === false) {
+      parts.push('<span style="color:var(--warn)">Price-bar store unavailable' +
+        (bars.error ? ': ' + escHtml(bars.error) : '') + '.</span>');
+    } else if (bars && bars.ok && !bars.symbols) {
+      parts.push('<span style="color:var(--warn)">No daily price bars are stored yet — swing scanners cannot evaluate technical criteria.</span>');
+    }
+  }
+  el.innerHTML = parts.join('<br>');
+}
+
+function sdSetFilter(filter) {
+  sdState.filter = (filter === 'fundamental' || filter === 'swing') ? filter : 'all';
+  sdRenderList();
+}
+
+function sdBindActions(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-sd-open]').forEach(function(el) {
+    el.addEventListener('click', function() {
+      sdOpen(el.getAttribute('data-sd-open'), false);
+    });
+    el.addEventListener('keydown', function(ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        sdOpen(el.getAttribute('data-sd-open'), false);
+      }
+    });
+  });
+  root.querySelectorAll('[data-sd-back]').forEach(function(el) {
+    el.addEventListener('click', sdCloseDetail);
+  });
+  root.querySelectorAll('[data-sd-refresh]').forEach(function(el) {
+    el.addEventListener('click', function() {
+      if (sdState.selected) sdOpen(sdState.selected, true);
+    });
+  });
+  root.querySelectorAll('[data-sd-reload]').forEach(function(el) {
+    el.addEventListener('click', function() { sdReload(false); });
+  });
+}
+
+function sdCardHtml(def) {
+  var isSwing = def.category === 'swing';
+  var sum = sdState.summaries[def.id];
+  var rules = Array.isArray(def.rules) ? def.rules : [];
+  var catCls = isSwing ? 'swing' : 'fund';
+  var countsHtml;
+  if (sum && sum.universe) {
+    countsHtml = '<span class="sd-count' + (sum.universe.matched > 0 ? ' hit' : '') + '">' +
+        sdFmtNum(sum.universe.matched) + ' matched</span>' +
+      '<span class="sd-count gap">' + sdFmtNum(sum.universe.insufficient) + ' insufficient</span>' +
+      (sum.universe.excluded > 0
+        ? '<span class="sd-count ex">' + sdFmtNum(sum.universe.excluded) + ' excluded</span>'
+        : '');
+  } else if (sdState.summaryLoading) {
+    countsHtml = '<span class="sd-count">Computing counts…</span>';
+  } else if (sdState.summaryErr) {
+    countsHtml = '<span class="sd-count">Counts unavailable</span>';
+  } else {
+    countsHtml = '<span class="sd-count">' + rules.length + ' rules</span>';
+  }
+  var extra = '';
+  if (isSwing && def.id === 'volume-surge-delivery') {
+    extra = '<div class="sd-card-src" style="color:var(--warn)">Delivery % unavailable — technical pass only; manual delivery confirmation required.</div>';
+  }
+  return '<div class="sd-card" role="button" tabindex="0" data-sd-open="' + escHtml(def.id) + '">' +
+    '<div class="sd-card-top">' +
+      '<span class="sd-code">' + escHtml(def.code) + '</span>' +
+      '<span class="sd-pill ' + catCls + '">' + (isSwing ? 'Swing' : 'Long-term') + '</span>' +
+    '</div>' +
+    '<div class="sd-card-name">' + escHtml(def.name) + '</div>' +
+    '<div class="sd-card-src">' + escHtml(def.source || '') + '</div>' +
+    '<div class="sd-card-summary">' + escHtml(def.summary || '') + '</div>' +
+    extra +
+    (rules.length ? '<div class="sd-card-rules">' + escHtml(rules.join(' · ')) + '</div>' : '') +
+    '<div class="sd-card-foot">' +
+      '<div class="sd-card-counts">' + countsHtml + '</div>' +
+      '<span>Open →</span>' +
+    '</div>' +
+  '</div>';
+}
+
+function sdRenderList() {
+  var defs = sdState.defs || [];
+  var counts = { fundamental: 0, swing: 0 };
+  defs.forEach(function(d) {
+    if (d && counts[d.category] != null) counts[d.category]++;
+  });
+  var nAll = document.getElementById('sd-n-all');
+  var nFund = document.getElementById('sd-n-fund');
+  var nSwing = document.getElementById('sd-n-swing');
+  if (nAll) nAll.textContent = String(defs.length || 28);
+  if (nFund) nFund.textContent = String(defs.length ? counts.fundamental : 20);
+  if (nSwing) nSwing.textContent = String(defs.length ? counts.swing : 8);
+
+  var tabs = document.querySelectorAll('#sd-tabs .sd-tab');
+  tabs.forEach(function(t) {
+    t.classList.toggle('active', t.getAttribute('data-sd-filter') === sdState.filter);
+  });
+
+  var grid = document.getElementById('sd-grid');
+  if (!grid) return;
+
+  if (sdState.dirError && !defs.length) {
+    grid.innerHTML = '<div class="sd-empty">Scanners Directory API unavailable.<br>' +
+      escHtml(sdState.dirError) +
+      '<br><button class="sd-btn" data-sd-reload style="margin-top:8px"><i class="ti ti-refresh"></i> Retry</button></div>';
+    sdBindActions(grid);
+    return;
+  }
+  if (!defs.length) {
+    grid.innerHTML = '<div class="sd-empty">Loading directory…</div>';
+    return;
+  }
+
+  var qEl = document.getElementById('sd-q');
+  var q = qEl ? String(qEl.value || '').trim().toLowerCase() : '';
+  var list = defs.filter(function(def) {
+    if (sdState.filter !== 'all' && def.category !== sdState.filter) return false;
+    if (!q) return true;
+    var hay = [
+      def.code, def.name, def.category, def.source, def.summary, def.horizon,
+      def.evidence, def.caveat, def.dataNotes,
+      (def.rules || []).join(' '),
+      (def.manualChecks || []).join(' ')
+    ].join(' ').toLowerCase();
+    return hay.indexOf(q) !== -1;
+  });
+
+  if (!list.length) {
+    grid.innerHTML = '<div class="sd-empty">No scanners match &quot;' + escHtml(q) + '&quot; in this category.</div>';
+    return;
+  }
+  grid.innerHTML = list.map(sdCardHtml).join('');
+  sdBindActions(grid);
+}
+
+function sdShowDirectoryArea() {
+  var open = !!sdState.selected;
+  var detail = document.getElementById('sd-detail');
+  var grid = document.getElementById('sd-grid');
+  var toolbar = document.getElementById('sd-toolbar');
+  if (detail) detail.style.display = open ? 'flex' : 'none';
+  if (grid) grid.style.display = open ? 'none' : 'grid';
+  if (toolbar) toolbar.style.display = open ? 'none' : 'flex';
+}
+
+async function sdOpen(id, refresh) {
+  if (!id) return;
+  var token = ++sdState.detailToken;
+  sdState.selected = id;
+  sdState.detail = null;
+  sdState.detailLoading = true;
+  sdState.detailErr = null;
+  sdShowDirectoryArea();
+  sdRenderDetail();
+  var main = document.getElementById('main');
+  if (main) main.scrollTop = 0;
+
+  try {
+    var path = '/scanner-directory/' + encodeURIComponent(id) + (refresh ? '?refresh=1' : '');
+    var data = await sdFetchJson(path, refresh ? 45000 : 30000);
+    if (token !== sdState.detailToken || sdState.selected !== id) return;
+    sdState.detail = data;
+    sdState.detailLoading = false;
+    if (data && data.scanner && data.universe) {
+      sdState.summaries[id] = {
+        id: data.scanner.id,
+        code: data.scanner.code,
+        name: data.scanner.name,
+        category: data.scanner.category,
+        universe: data.universe,
+        coverage: data.coverage,
+        topDataGaps: (data.dataGaps || []).slice(0, 3)
+      };
+    }
+    sdRenderDetail();
+  } catch (e) {
+    if (token !== sdState.detailToken || sdState.selected !== id) return;
+    sdState.detailLoading = false;
+    sdState.detailErr = e.message || String(e);
+    sdRenderDetail();
+  }
+}
+
+function sdCloseDetail() {
+  sdState.detailToken++;
+  sdState.selected = null;
+  sdState.detail = null;
+  sdState.detailErr = null;
+  sdState.detailLoading = false;
+  var detail = document.getElementById('sd-detail');
+  if (detail) detail.innerHTML = '';
+  sdShowDirectoryArea();
+  sdRenderList();
+  var main = document.getElementById('main');
+  if (main) main.scrollTop = 0;
+}
+
+function sdStatHtml(cls, value, label) {
+  return '<div class="sd-stat' + (cls ? ' ' + cls : '') + '">' +
+    '<div class="sd-stat-v">' + escHtml(sdFmtNum(value)) + '</div>' +
+    '<div class="sd-stat-l">' + escHtml(label) + '</div>' +
+  '</div>';
+}
+
+function sdSection(title, sub, bodyHtml) {
+  return '<div class="sd-section">' +
+    '<div class="sd-section-h"><span>' + escHtml(title) + '</span>' +
+    (sub ? '<small>' + escHtml(sub) + '</small>' : '') + '</div>' +
+    bodyHtml +
+  '</div>';
+}
+
+function sdCriterionHtml(c) {
+  var st = c.status === 'pass' ? 'pass' : c.status === 'fail' ? 'fail' : 'missing';
+  var lbl = st === 'pass' ? 'PASS' : st === 'fail' ? 'FAIL' : 'MISSING';
+  var actual = c.actual;
+  if (actual === null || actual === undefined || actual === '') {
+    actual = '—';
+  } else if (typeof actual === 'number') {
+    actual = sdFmtNum(actual);
+  } else if (typeof actual === 'object') {
+    try { actual = JSON.stringify(actual); } catch (e) { actual = String(actual); }
+  } else {
+    actual = String(actual);
+  }
+  var detail = c.detail != null ? String(c.detail) : '';
+  return '<div class="sd-crit ' + st + '">' +
+    '<div class="sd-crit-top">' +
+      '<span class="sd-crit-label">' + escHtml(c.label || c.key || 'Criterion') + '</span>' +
+      '<span class="sd-status-pill ' + st + '">' + lbl + '</span>' +
+    '</div>' +
+    '<div class="sd-crit-exp">Required: ' + escHtml(c.expected == null ? '—' : c.expected) + '</div>' +
+    '<div class="sd-crit-act">Observed: ' + escHtml(actual) + '</div>' +
+    (detail ? '<div class="sd-crit-exp">' + escHtml(detail) + '</div>' : '') +
+  '</div>';
+}
+
+function sdMatchesHtml(d) {
+  var matches = Array.isArray(d.matches) ? d.matches.slice() : [];
+  var sc = d.scanner || {};
+  matches.sort(function(a, b) {
+    return String(a.symbol).localeCompare(String(b.symbol));
+  });
+  if (!matches.length) {
+    var ins = d.universe && d.universe.insufficient ? d.universe.insufficient : 0;
+    return '<div class="sd-empty" style="margin:8px 9px;padding:14px 10px">No stocks matched all criteria in this evaluation. ' +
+      (ins > 0
+        ? 'Some symbols could not be fully evaluated — see data gaps below.'
+        : 'That is a valid outcome of a mechanical screen, not a data error.') +
+      '</div>';
+  }
+  var html = '<div class="sd-match-list">';
+  matches.forEach(function(m) {
+    var metaBits = [];
+    if (sc.id === 'volume-surge-delivery') {
+      metaBits.push('technical pass only — delivery confirmation pending manual check');
+    }
+    if (m.sector) metaBits.push(m.sector);
+    if (m.cap) metaBits.push(m.cap);
+    if (m.industry && m.industry !== m.sector) metaBits.push(m.industry);
+    if (m.passCount != null && m.totalCount != null) {
+      metaBits.push(m.passCount + '/' + m.totalCount + ' criteria passed');
+    }
+    if (m.fundamentalFetchedAt) {
+      metaBits.push('Snapshot ' + sdFmtTime(m.fundamentalFetchedAt) + (m.fundamentalStale ? ' (stale)' : ''));
+    }
+    if (m.priceAsOf) metaBits.push('Price as of ' + m.priceAsOf);
+    var crits = (m.criteria || []).map(sdCriterionHtml).join('');
+    var passLabel = m.passCount != null && m.totalCount != null
+      ? m.passCount + '/' + m.totalCount + ' PASS'
+      : 'PASS';
+    html += '<details class="sd-match">' +
+      '<summary>' +
+        '<span class="sd-match-sym">' + escHtml(m.symbol) + '</span>' +
+        '<span class="sd-match-name">' + escHtml(m.name || m.symbol) + '</span>' +
+        '<span class="sd-match-meta">' + escHtml(metaBits.join(' · ')) + '</span>' +
+        '<span class="sd-pill pass">' + escHtml(passLabel) + '</span>' +
+      '</summary>' +
+      '<div class="sd-match-body">' + crits + '</div>' +
+    '</details>';
+  });
+  html += '</div>';
+  return html;
+}
+
+function sdCoverageHtml(d) {
+  var c = d.coverage || {};
+  var sc = d.scanner || {};
+  var rows = [];
+  if (sc.category === 'fundamental') {
+    var evald = d.universe ? d.universe.evaluated : 0;
+    rows.push(['Source', c.source]);
+    rows.push(['Cached / evaluated', (c.cachedSymbols || 0) + ' / ' + evald]);
+    rows.push(['Fresh / stale / missing', (c.freshSymbols || 0) + ' / ' + (c.staleSymbols || 0) + ' / ' + (c.missingSymbols || 0)]);
+    rows.push(['Latest snapshot', sdFmtTime(c.latestFetchedAt)]);
+    rows.push(['Cache TTL', c.ttlHours != null ? c.ttlHours + ' h' : '—']);
+    rows.push(['Database', c.databaseConfigured ? 'configured' : 'not configured']);
+  } else {
+    rows.push(['Source', c.source]);
+    rows.push(['Symbols with bars / SMA200', (c.symbolsWithBars || 0) + ' / ' + (c.symbolsWithSma200 || 0)]);
+    rows.push(['Missing bars', c.missingBars != null ? sdFmtNum(c.missingBars) : '—']);
+    rows.push(['Latest price bar', c.latestBarDate || '—']);
+    rows.push(['Benchmark (6M)', c.benchmarkAvailable
+      ? (c.benchmarkReturn6MPct != null ? sdFmtNum(c.benchmarkReturn6MPct) + '%' : 'available')
+      : 'unavailable']);
+    if (c.groupedHistory) rows.push(['Window', c.groupedHistory]);
+  }
+  var inner = rows.map(function(r) {
+    return '<div><b>' + escHtml(r[0]) + ':</b> ' + escHtml(r[1] == null || r[1] === '' ? '—' : r[1]) + '</div>';
+  }).join('');
+  return '<div class="sd-coverage">' + inner + '</div>';
+}
+
+function sdDataGapsHtml(d) {
+  var gaps = Array.isArray(d.dataGaps) ? d.dataGaps : [];
+  if (!gaps.length) {
+    return '<div class="sd-section-b">No missing-input gaps were recorded. Every evaluated symbol had the inputs needed to apply the rules.</div>';
+  }
+  var rows = gaps.map(function(g) {
+    return '<tr>' +
+      '<td>' + escHtml(g.criterion) + '</td>' +
+      '<td class="num">' + escHtml(sdFmtNum(g.missingSymbols)) + '</td>' +
+      '<td class="num">' + (g.shareOfEvaluatedPct != null ? escHtml(sdFmtNum(g.shareOfEvaluatedPct)) + '%' : '—') + '</td>' +
+    '</tr>';
+  }).join('');
+  return '<div class="sd-gap-wrap"><table class="sd-gap-tbl">' +
+    '<thead><tr><th>Criterion missing an input</th><th style="text-align:right">Symbols</th><th style="text-align:right">Share evaluated</th></tr></thead>' +
+    '<tbody>' + rows + '</tbody></table></div>';
+}
+
+function sdInsufficientHtml(d) {
+  var ins = d.insufficientSamples || {};
+  var items = Array.isArray(ins.items) ? ins.items : [];
+  if (!items.length) return '';
+  var rows = items.map(function(it) {
+    var missing = Array.isArray(it.missingInputs) ? it.missingInputs : [];
+    return '<tr>' +
+      '<td><span class="sym">' + escHtml(it.symbol) + '</span></td>' +
+      '<td>' + escHtml(it.name || it.symbol) + '</td>' +
+      '<td>' + escHtml(it.sector || '—') + '</td>' +
+      '<td>' + escHtml(missing.join(', ') || '—') +
+        (it.missingCount != null ? ' (' + escHtml(sdFmtNum(it.missingCount)) + ')' : '') + '</td>' +
+    '</tr>';
+  }).join('');
+  return '<div class="sd-section-b" style="padding-bottom:4px">No criterion failed; at least one required input was unavailable. Sample shows ' +
+      escHtml(sdFmtNum(items.length)) + ' of ' + escHtml(sdFmtNum(ins.total)) + ' symbols' +
+      (ins.truncated ? ' (capped at 50)' : '') + '.</div>' +
+    '<div class="sd-gap-wrap"><table class="sd-gap-tbl">' +
+      '<thead><tr><th>Symbol</th><th>Stock</th><th>Sector</th><th>Missing inputs (count)</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>';
+}
+
+function sdExcludedHtml(d) {
+  var ex = d.excluded || {};
+  var sectors = Array.isArray(ex.sectors) ? ex.sectors : [];
+  var symbols = Array.isArray(ex.symbols) ? ex.symbols : [];
+  var html = '<div class="sd-section-b">' +
+    '<p><b>Sector rule:</b> ' + escHtml(sectors.join(', ') || '—') + '</p>' +
+    '<p>Excluded names are outside the scope of this screen and are not counted as failures.</p>' +
+  '</div>';
+  if (symbols.length) {
+    html += '<div class="sd-note"><details><summary style="cursor:pointer;color:var(--acc2)">Show ' +
+      escHtml(sdFmtNum(symbols.length)) + ' excluded symbols</summary>' +
+      '<div style="margin-top:5px;line-height:1.6">' + escHtml(symbols.join(', ')) + '</div>' +
+    '</details></div>';
+  }
+  return html;
+}
+
+function sdRenderDetail() {
+  var el = document.getElementById('sd-detail');
+  if (!el) return;
+  if (!sdState.selected) {
+    el.style.display = 'none';
+    return;
+  }
+  sdShowDirectoryArea();
+  var def = sdFindDef(sdState.selected) || {};
+  var back = '<button class="sd-btn" data-sd-back><i class="ti ti-arrow-left"></i> Back to directory</button>';
+
+  if (sdState.detailLoading) {
+    el.innerHTML = '<div class="sd-detail-head">' +
+      '<div class="sd-detail-main">' +
+        '<div class="sd-detail-title"><span class="sd-code">' + escHtml(def.code || '') + '</span> ' +
+          escHtml(def.name || sdState.selected) + '</div>' +
+        '<div class="sd-detail-sub">Evaluating rules…</div>' +
+      '</div>' +
+      '<div class="sd-detail-actions">' + back + '</div>' +
+    '</div>' +
+    '<div class="sd-loading"><i class="ti ti-refresh sd-spin"></i>Loading scanner results…</div>';
+    sdBindActions(el);
+    return;
+  }
+
+  if (sdState.detailErr || !sdState.detail) {
+    el.innerHTML = '<div class="sd-detail-head">' +
+      '<div class="sd-detail-main">' +
+        '<div class="sd-detail-title"><span class="sd-code">' + escHtml(def.code || '') + '</span> ' +
+          escHtml(def.name || sdState.selected) + '</div>' +
+        '<div class="sd-detail-sub">Could not load this scanner</div>' +
+      '</div>' +
+      '<div class="sd-detail-actions">' + back + '</div>' +
+    '</div>' +
+    '<div class="sd-banner err">' + escHtml(sdState.detailErr || 'No result returned') +
+      '<br><button class="sd-btn" data-sd-refresh style="margin-top:6px"><i class="ti ti-refresh"></i> Retry</button></div>';
+    sdBindActions(el);
+    return;
+  }
+
+  var d = sdState.detail;
+  var sc = d.scanner || def;
+  var u = d.universe || {};
+  var isSwing = sc.category === 'swing';
+  var evaluated = u.evaluated || 0;
+  var matched = u.matched || 0;
+  var insufficient = u.insufficient || 0;
+  var notMatched = u.notMatched || 0;
+  var excluded = u.excluded || 0;
+  var catCls = isSwing ? 'swing' : 'fund';
+  var parts = [];
+
+  parts.push('<div class="sd-detail-head">' +
+    '<div class="sd-detail-main">' +
+      '<div class="sd-detail-title"><span class="sd-code">' + escHtml(sc.code || '') + '</span> ' +
+        escHtml(sc.name || '') +
+        ' <span class="sd-pill ' + catCls + '">' + (isSwing ? 'Swing / technical' : 'Long-term / fundamental') + '</span>' +
+      '</div>' +
+      '<div class="sd-detail-sub">' + escHtml(sc.source || '') +
+        ' · Horizon: ' + escHtml(sc.horizon || '—') +
+        ' · Generated ' + escHtml(sdFmtTime(d.generatedAt)) + '</div>' +
+    '</div>' +
+    '<div class="sd-detail-actions">' + back +
+      (isSwing
+        ? '<button class="sd-btn" data-sd-refresh title="Bypass cached technical facts and refetch the benchmark"><i class="ti ti-refresh"></i> Refresh prices</button>'
+        : '<span class="sd-chip">Cached fundamentals</span>') +
+    '</div>' +
+  '</div>');
+
+  if (sc.id === 'volume-surge-delivery') {
+    parts.push('<div class="sd-banner">Delivery percentage is not available from cached OHLCV. This screen evaluates technical criteria only; every match still requires manual delivery confirmation before the setup is complete.</div>');
+  }
+
+  var insPct = evaluated ? Math.round((insufficient / evaluated) * 1000) / 10 : null;
+  parts.push('<div class="sd-stats">' +
+    sdStatHtml('hit', matched, 'Matched') +
+    sdStatHtml('miss', notMatched, 'Not matched') +
+    sdStatHtml('gap', insufficient, 'Insufficient data' + (insPct != null ? ' (' + insPct + '%)' : '')) +
+    sdStatHtml('ex', excluded, 'Excluded sectors') +
+    sdStatHtml('', evaluated, 'Evaluated / ' + (u.total != null ? u.total : evaluated) + ' universe') +
+  '</div>');
+
+  parts.push(sdSection('Universe coverage', 'Inputs available at evaluation time', sdCoverageHtml(d)));
+  parts.push(sdSection('Matches', matched + ' of ' + evaluated + ' evaluated', sdMatchesHtml(d)));
+
+  var gaps = Array.isArray(d.dataGaps) ? d.dataGaps : [];
+  parts.push(sdSection('Data gaps',
+    gaps.length ? gaps.length + (gaps.length === 1 ? ' criterion' : ' criteria') + ' missing inputs' : 'none',
+    sdDataGapsHtml(d)));
+
+  var ins = d.insufficientSamples || {};
+  if ((ins.total || 0) > 0) {
+    parts.push(sdSection('Insufficient-data samples',
+      ins.shown != null ? ins.shown + ' shown of ' + ins.total : ins.total + ' symbols',
+      sdInsufficientHtml(d)));
+  }
+
+  if (excluded > 0) {
+    parts.push(sdSection('Excluded symbols', sdFmtNum(excluded) + ' not evaluated', sdExcludedHtml(d)));
+  }
+
+  var rules = Array.isArray(sc.rules) ? sc.rules : [];
+  var ruleBody = '<div class="sd-section-b">' +
+    (sc.summary ? '<p>' + escHtml(sc.summary) + '</p>' : '') +
+    (rules.length
+      ? '<ul class="sd-rules">' + rules.map(function(r) { return '<li>' + escHtml(r) + '</li>'; }).join('') + '</ul>'
+      : '<p>No rule description supplied.</p>') +
+    (Array.isArray(sc.excludedSectors) && sc.excludedSectors.length
+      ? '<p><b>Sector exclusions:</b> ' + escHtml(sc.excludedSectors.join(', ')) + '</p>'
+      : '') +
+  '</div>';
+  parts.push(sdSection('Rules', rules.length + (rules.length === 1 ? ' rule' : ' rules'), ruleBody));
+
+  parts.push(sdSection('Evidence & limitations', null,
+    '<div class="sd-section-b">' +
+      '<p><b>Source:</b> ' + escHtml(sc.source || '—') + '</p>' +
+      '<p><b>Evidence:</b> ' + escHtml(sc.evidence || '—') + '</p>' +
+      '<p><b>Caveat:</b> ' + escHtml(sc.caveat || '—') + '</p>' +
+    '</div>'));
+
+  var checks = Array.isArray(sc.manualChecks) ? sc.manualChecks : [];
+  if (checks.length) {
+    parts.push(sdSection('Manual checks', checks.length + ' to verify',
+      '<div class="sd-section-b"><ul class="sd-rules">' +
+        checks.map(function(c) { return '<li>' + escHtml(c) + '</li>'; }).join('') +
+      '</ul></div>'));
+  }
+
+  if (sc.dataNotes) {
+    parts.push(sdSection('Data notes', null,
+      '<div class="sd-section-b">' + escHtml(sc.dataNotes) + '</div>'));
+  }
+
+  var disc = d.disclaimer || (sdState.meta && sdState.meta.disclaimer) || SD_DEFAULT_DISCLAIMER;
+  parts.push('<div class="sd-note">Generated ' + escHtml(sdFmtTime(d.generatedAt)) +
+    (d.durationMs != null ? ' · computed in ' + escHtml(sdFmtNum(d.durationMs)) + ' ms' : '') +
+    '. ' + escHtml(disc) + '</div>');
+
+  el.innerHTML = parts.join('');
+  sdBindActions(el);
+}

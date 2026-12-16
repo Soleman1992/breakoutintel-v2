@@ -11,7 +11,7 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%232563EB'/><text x='50%' y='56%' font-family='monospace' font-weight='700' font-size='14' fill='white' text-anchor='middle' dominant-baseline='middle'>BI</text></svg>">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.31.0/dist/tabler-icons.min.css">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<link rel="stylesheet" href="public/styles.css?v=20261216-actions">
+<link rel="stylesheet" href="public/styles.css?v=20261216-screeners">
 </head>
 <body>
 <div class="term">
@@ -65,6 +65,7 @@
   <div class="sb-it" id="nav-holdings" onclick="switchView('holdings')"><div class="sb-lb"><i class="ti ti-wallet" style="font-size:14px;color:var(--acc2)"></i><span>Holdings</span></div><div class="sb-bd bg-b" id="sb-hold">—</div></div>
   <div class="sb-it" id="nav-news" onclick="switchView('news')"><div class="sb-lb"><i class="ti ti-news" style="font-size:14px"></i><span>News</span></div></div>
   <div class="sb-it" id="nav-rankings" onclick="switchView('rankings')"><div class="sb-lb"><i class="ti ti-trophy" style="font-size:14px"></i><span>Rankings</span></div></div>
+  <div class="sb-it" id="nav-scanner-directory" onclick="switchView('scanner-directory')"><div class="sb-lb"><i class="ti ti-layout-grid" style="font-size:14px"></i><span>Scanners Directory</span></div></div>
   <div class="sb-it" id="nav-signal-perf" onclick="switchView('signal-perf')"><div class="sb-lb"><i class="ti ti-target-arrow" style="font-size:14px"></i><span>Signal Performance</span></div></div>
   <div class="sb-sec">Watchlist</div>
   <div class="sb-it" onclick="setFilter('pre')"><div class="sb-lb"><div style="width:6px;height:6px;border-radius:50%;background:var(--warn);flex-shrink:0"></div><span>Pre-Breakout</span></div><div class="sb-bd bg-y" id="sb-pre">—</div></div>
@@ -611,6 +612,33 @@
   </div>
 </div>
 
+<!-- ── Scanners Directory — 28 fundamental + swing screens ─────────────── -->
+<div id="view-scanner-directory" style="display:none">
+  <div class="sd-wrap">
+    <div class="sd-head">
+      <div class="sd-headmain">
+        <div class="sd-title"><i class="ti ti-layout-grid" style="font-size:14px;color:var(--acc2)"></i> Scanners Directory</div>
+        <div class="sd-sub">28 rule-based screens · 20 long-term fundamental · 8 swing technical · missing inputs are reported, never guessed</div>
+      </div>
+      <div class="sd-headmeta">
+        <span class="sd-chip" id="sd-cache-chip">Cache —</span>
+        <button class="sd-btn" id="sd-reload-btn" onclick="sdReload()"><i class="ti ti-refresh"></i> Reload</button>
+      </div>
+    </div>
+    <div class="sd-banner" id="sd-banner">Screeners are mechanical research aids, not recommendations. Verify primary filings and current prices before acting.</div>
+    <div class="sd-toolbar" id="sd-toolbar">
+      <div class="sd-tabs" id="sd-tabs">
+        <button class="sd-tab active" data-sd-filter="all" onclick="sdSetFilter('all', this)">All <span id="sd-n-all">28</span></button>
+        <button class="sd-tab" data-sd-filter="fundamental" onclick="sdSetFilter('fundamental', this)">Long-term <span id="sd-n-fund">20</span></button>
+        <button class="sd-tab" data-sd-filter="swing" onclick="sdSetFilter('swing', this)">Swing <span id="sd-n-swing">8</span></button>
+      </div>
+      <input id="sd-q" class="sd-search" placeholder="Search name, source or rule…" oninput="sdRenderList()" autocomplete="off">
+    </div>
+    <div class="sd-grid" id="sd-grid"><div class="sd-empty">Loading directory…</div></div>
+    <div class="sd-detail" id="sd-detail" style="display:none"></div>
+  </div>
+</div>
+
 <!-- ── Signal Performance — forward outcomes of published consensus signals ── -->
 <div id="view-signal-perf" style="display:none">
   <div class="panel">
@@ -1139,6 +1167,6 @@
   </div>
 </div>
 
-<script src="public/app.js?v=20261216-actions"></script>
+<script src="public/app.js?v=20261216-screeners"></script>
 </body>
 </html>

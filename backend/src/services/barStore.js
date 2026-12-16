@@ -81,6 +81,57 @@ class BarStore {
   }
 
   /**
+   * Bulk daily bars for many symbols, oldest -> newest, capped per symbol.
+   * Returns a Map<SYMBOL, bars[]>; symbols without rows are omitted.
+   * Fails soft (empty Map) like getDaily.
+   */
+  async getDailyMany(symbols, limit = 300) {
+    const empty = new Map();
+    if (!this.db || !Array.isArray(symbols) || this._circuitOpen()) return empty;
+    const cleaned = [...new Set(
+      symbols
+        .map(s => String(s || '').replace(/\.NS$/i, '').toUpperCase())
+        .filter(Boolean)
+    )];
+    if (!cleaned.length) return empty;
+    const cap = Math.max(1, Math.min(Number(limit) || 300, 1000));
+    try {
+      const { rows } = await this.db.query(
+        `SELECT symbol,
+                to_char(trade_date, 'YYYY-MM-DD') AS d,
+                open, high, low, close, volume
+           FROM (
+             SELECT symbol, trade_date, open, high, low, close, volume,
+                    ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+               FROM symbol_bars
+              WHERE symbol = ANY($1::text[])
+           ) ranked
+          WHERE rn <= $2
+          ORDER BY symbol, trade_date ASC`,
+        [cleaned, cap]
+      );
+      const map = new Map();
+      for (const r of rows) {
+        const bars = map.get(r.symbol) || [];
+        bars.push({
+          t: Date.parse(r.d + 'T00:00:00Z'),
+          o: Number(r.open),
+          h: Number(r.high),
+          l: Number(r.low),
+          c: Number(r.close),
+          v: Number(r.volume) || 0,
+        });
+        map.set(r.symbol, bars);
+      }
+      return map;
+    } catch (e) {
+      this._tripCircuit();
+      console.warn('[BarStore] getDailyMany failed:', e.message);
+      return empty;
+    }
+  }
+
+  /**
    * Upsert bars for one symbol. Bars must have finite o/h/l/c.
    * @returns {number} number of rows sent to the database
    */
