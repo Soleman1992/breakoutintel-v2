@@ -3534,77 +3534,94 @@ async function submitDeletePosition() {
 
 // ─── RECOMMENDATION LABEL (backend tier is the single source of truth) ───────
 
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+    return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c];
+  });
+}
+
+// The backend consensus record owns `signal` (BUY / SELL / WAIT). Derive it
+// only as a fallback for records cached before that field existed.
+function getActionSignal(r) {
+  if (r && (r.signal === 'BUY' || r.signal === 'SELL' || r.signal === 'WAIT')) return r.signal;
+  if (!r || !r.tier || r.tier === 'REJECT') return 'WAIT';
+  if (r.direction === 'long') return 'BUY';
+  if (r.direction === 'short') return 'SELL';
+  return 'WAIT';
+}
+
 function getRecommendation(r) {
   var conf = r.confidenceScore != null ? r.confidenceScore : 50;
   var tier = r.tier || 'REJECT';
-  var dir  = r.direction || 'neutral';
-  var label, cls, color;
-
-  // The backend consensus engine decides the tier (run-relative score
-  // percentiles + absolute quality floors). This function must NOT invent its
-  // own thresholds: the previous conviction composite let stocks the backend
-  // had tiered REJECT display BUY/WATCHLIST. Tiers are mapped 1:1 here.
-  if (dir === 'short') {
-    if (tier === 'S' || tier === 'A')      { label = 'STRONG AVOID'; cls = 'rec-sa'; color = '#EF4444'; }
-    else if (tier === 'B' || tier === 'C') { label = 'AVOID';        cls = 'rec-av'; color = '#F97316'; }
-    else                                   { label = 'NEUTRAL';      cls = 'rec-n';  color = '#EAB308'; }
-  } else {
-    var BY_TIER = {
-      S:      ['STRONG BUY', 'rec-sb', '#22C55E'],
-      A:      ['BUY',        'rec-b',  '#4ADE80'],
-      B:      ['WATCHLIST',  'rec-wl', '#60A5FA'],
-      C:      ['WATCHLIST',  'rec-wl', '#60A5FA'],
-      REJECT: ['NEUTRAL',    'rec-n',  '#EAB308']
-    };
-    var m = BY_TIER[tier] || BY_TIER.REJECT;
-    label = m[0]; cls = m[1]; color = m[2];
-  }
-
-  var ACTIONS = {
-    'STRONG BUY':   'Suitable for immediate consideration',
-    'BUY':          'Favorable setup, monitor entry',
-    'WATCHLIST':    'Monitor for confirmation',
-    'NEUTRAL':      'No edge currently',
-    'AVOID':        'Risk outweighs opportunity',
-    'STRONG AVOID': 'Do not consider unless conditions change'
+  var signal = getActionSignal(r);
+  var STYLE = {
+    BUY:  { cls: 'rec-buy',  color: '#22C55E' },
+    SELL: { cls: 'rec-sell', color: '#EF4444' },
+    WAIT: { cls: 'rec-wait', color: '#EAB308' }
   };
-  var confLabel = conf >= 80 ? 'Very High Confidence'
-               : conf >= 65 ? 'High Confidence'
-               : conf >= 50 ? 'Medium Confidence' : 'Low Confidence';
-
-  return { label: label, cls: cls, color: color,
-           action: ACTIONS[label] || '', confLabel: confLabel };
+  var st = STYLE[signal] || STYLE.WAIT;
+  var strength = { S: 'strongest', A: 'strong', B: 'moderate', C: 'lower-conviction' }[tier] || '';
+  var ACTIONS = {
+    BUY:  'BUY: backend consensus selected a long setup' + (strength ? ' (' + strength + ' evidence)' : '') + '.',
+    SELL: 'SELL: backend consensus selected a short setup' + (strength ? ' (' + strength + ' evidence)' : '') + '.',
+    WAIT: 'WAIT: no qualified setup from this scan — see the reason below.'
+  };
+  var confLabel = conf >= 80 ? 'Very High Data Confidence'
+               : conf >= 65 ? 'High Data Confidence'
+               : conf >= 50 ? 'Medium Data Confidence' : 'Low Data Confidence';
+  var why = r.signalWhy || '';
+  if (!why && signal === 'WAIT') {
+    why = 'WAIT: ' + (r.rejectDetail || r.rejectReason || 'not enough qualified evidence in this scan') + '.';
+  }
+  return { label: signal, cls: st.cls, color: st.color,
+           action: ACTIONS[signal], confLabel: confLabel,
+           tierLabel: tier === 'REJECT' ? 'No tier' : ('Tier ' + tier), why: why };
 }
 
 function getRecReasons(r) {
-  var agree = r.agreementPct    || 0;
-  var brk   = r.breakoutProb    || 0;
-  var inst  = r.institutionalProb || 0;
-  var fb    = r.falseBORisk != null ? r.falseBORisk : 100;
-  var dir   = r.direction || 'neutral';
-  var score = r.consensusScore  || 0;
+  var agree = r.agreementPct != null ? r.agreementPct : 0;
+  var brk   = r.breakoutProb != null ? r.breakoutProb : null;
+  var inst  = r.institutionalProb != null ? r.institutionalProb : null;
+  var fb    = r.falseBORisk != null ? r.falseBORisk : null;
+  var score = r.consensusScore != null ? r.consensusScore : 0;
+  var signal = getActionSignal(r);
+  var explain = r.explainData || r.explain || {};
   var bull = [], risk = [];
 
-  if (dir === 'long') {
-    if (agree >= 80)       bull.push('High engine agreement (' + agree + '%)');
-    else if (agree >= 60)  bull.push('Moderate engine agreement (' + agree + '%)');
-    if (inst >= 65)        bull.push('Strong institutional participation (' + inst + ')');
-    if (brk  >= 65)        bull.push('Breakout probability above threshold (' + brk + ')');
-    if (fb   <= 20)        bull.push('Very low false-breakout risk (' + fb + ')');
-    else if (fb <= 30)     bull.push('Acceptable false-breakout risk (' + fb + ')');
-    if (score >= 85)       bull.push('High consensus score (' + score + ')');
+  function add(arr, text) {
+    if (text && arr.indexOf(text) === -1 && arr.length < 5) arr.push(text);
   }
-  if (dir === 'short')     risk.push('Majority engines bearish — market structure unfavorable');
-  if (dir === 'neutral')   risk.push('No clear directional consensus');
-  if (fb  > 50)            risk.push('High false-breakout risk (' + fb + ')');
-  else if (fb > 30)        risk.push('Elevated false-breakout risk (' + fb + ')');
-  if (brk  < 40)           risk.push('Weak breakout probability (' + brk + ')');
-  if (inst < 40)           risk.push('Institutional participation weak (' + inst + ')');
-  if (agree < 60)          risk.push('Low engine agreement (' + agree + '%)');
 
-  var explain = r.explainData || r.explain || {};
-  (explain.positiveSignals || []).forEach(function(s){ if (bull.length < 5) bull.push(s); });
-  (explain.riskSignals     || []).forEach(function(s){ if (risk.length < 5) risk.push(s); });
+  // Backend explain lists are direction-aware: positiveSignals are evidence
+  // for the selected side (bullish for BUY/long, bearish for SELL/short) and
+  // riskSignals are counter-evidence or adverse conditions.
+  (explain.positiveSignals || []).forEach(function(s){ add(bull, s); });
+  (explain.riskSignals     || []).forEach(function(s){ add(risk, s); });
+
+  if (agree >= 80) add(bull, 'High engine agreement (' + agree + '%)');
+  else if (agree > 0 && agree < 60) add(risk, 'Low engine agreement (' + agree + '%)');
+
+  if (signal === 'BUY') {
+    if (score >= 85) add(bull, 'High consensus score (' + score + ')');
+    if (inst != null && inst >= 65) add(bull, 'Strong institutional participation score (' + inst + ')');
+    else if (inst != null && inst < 40) add(risk, 'Institutional participation weak (' + inst + ')');
+    if (brk != null && brk >= 65) add(bull, 'Breakout score above threshold (' + brk + ')');
+    else if (brk != null && brk < 40) add(risk, 'Breakout score weak (' + brk + ')');
+    if (fb != null && fb <= 20) add(bull, 'Low false-breakout risk score (' + fb + ')');
+    else if (fb != null && fb > 50) add(risk, 'High false-breakout risk score (' + fb + ')');
+    else if (fb != null && fb > 30) add(risk, 'Elevated false-breakout risk score (' + fb + ')');
+  } else if (signal === 'SELL') {
+    if (score >= 85) add(bull, 'High bearish consensus score (' + score + ')');
+    // inst/brk are computed from long-side sub-scores; do not present them as
+    // bearish support. Only list false-breakout risk when it is a genuine risk.
+    if (fb != null && fb > 50) add(risk, 'Elevated late-entry / false-breakout risk (' + fb + ')');
+  } else {
+    if (r.rejectReason) add(risk, 'Wait reason: ' + r.rejectReason.replace(/_/g, ' '));
+    else if (r.signalWhy) add(risk, r.signalWhy);
+  }
+
+  if (!bull.length) add(bull, signal === 'WAIT' ? 'No qualifying side yet' : 'Backend consensus selected this setup');
+  if (!risk.length) add(risk, signal === 'WAIT' ? 'Waiting for stronger agreement and score' : 'No adverse engine flags on record');
   return { bull: bull, risk: risk };
 }
 
@@ -3644,7 +3661,10 @@ function renderRankingsTable() {
   if (!tbody) return;
   var rows = rkState.data;
   if (!rows || !rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="rk-empty"><i class="ti ti-database-off" style="font-size:22px;display:block;margin-bottom:8px"></i>No rankings yet — click <b>Scan Now</b> to trigger a scan, or wait for the scheduled EOD scan (16:30 IST)</td></tr>';
+    var emptyMsg = rkState.tier === 'WAIT'
+      ? 'No WAIT rows in the latest scan snapshot.'
+      : 'No rankings yet — click <b>Scan Now</b> to trigger a scan, or wait for the scheduled EOD scan (16:30 IST)';
+    tbody.innerHTML = '<tr><td colspan="9" class="rk-empty"><i class="ti ti-database-off" style="font-size:22px;display:block;margin-bottom:8px"></i>' + emptyMsg + '</td></tr>';
     return;
   }
   var TIER_C = { S:'#F59E0B', A:'#22C55E', B:'#2563EB', C:'#94A3C0', REJECT:'#4B607E' };
@@ -3668,7 +3688,8 @@ function renderRankingsTable() {
       '<td><div style="display:flex;align-items:center;gap:5px"><span style="font-weight:600">' + r.ticker + '</span>' +
         '<span style="font-size:9px;padding:1px 5px;border-radius:3px;background:' + cc + '22;color:' + cc + '">' + (r.category||'').slice(0,3) + '</span></div>' +
         '<div style="font-size:9px;color:var(--t3)">' + (r.sector||'') + '</div></td>' +
-      '<td><span class="rec-badge ' + rec.cls + '">' + rec.label + '</span></td>' +
+      '<td><span class="rec-badge ' + rec.cls + '" title="' + escHtml(rec.why || rec.action) + '">' + rec.label + '</span>' +
+        '<div style="font-size:8px;color:var(--t3);margin-top:2px;white-space:nowrap">' + escHtml(rec.tierLabel) + '</div></td>' +
       '<td><div style="display:flex;align-items:center;gap:6px">' +
         '<div class="rk-bar-track" style="width:65px"><div class="rk-bar-fill" style="width:' + barW + '%;background:' + barC + '"></div></div>' +
         '<span style="font-weight:600;color:var(--t1)">' + score + '</span></div></td>' +
@@ -3769,6 +3790,7 @@ async function openRankDrill(ticker) {
 
     var posHtml = (explain.positiveSignals||[]).map(function(s){ return '<div class="rk-signal" style="color:var(--up)">\u2713 ' + s + '</div>'; }).join('');
     var rskHtml = (explain.riskSignals||[]).map(function(s){ return '<div class="rk-signal" style="color:var(--dn)">\u26a0 ' + s + '</div>'; }).join('');
+    var whyText = r.signalWhy || rec.why || rec.action;
 
     panel.innerHTML =
       '<div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:10px">' +
@@ -3784,11 +3806,12 @@ async function openRankDrill(ticker) {
       '<div style="background:var(--bg2);border:1px solid ' + rec.color + '44;border-radius:8px;padding:12px;margin-bottom:10px">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">' +
           '<span style="font-size:14px;font-weight:700;letter-spacing:.04em;color:' + rec.color + '">' + rec.label + '</span>' +
-          '<span style="font-size:9px;padding:2px 8px;border-radius:10px;border:1px solid var(--bd);color:var(--t2)">' + rec.confLabel + '</span>' +
+          '<span style="font-size:9px;padding:2px 8px;border-radius:10px;border:1px solid var(--bd);color:var(--t2)">' + rec.tierLabel + ' \u00b7 ' + rec.confLabel + '</span>' +
         '</div>' +
         '<div style="font-size:10px;color:var(--t2);font-style:italic;margin-bottom:8px">' + rec.action + '</div>' +
         '<div style="display:flex;flex-wrap:wrap;gap:4px">' + bullTags + riskTags + '</div>' +
       '</div>' +
+      '<div class="rk-why"><div class="rk-why-label">Why ' + rec.label + '</div>' + escHtml(whyText) + '</div>' +
       '<div class="rk-metric-grid">' +
         chip('Agreement', (r.agreementPct != null ? r.agreementPct + '%' : '\u2014'), r.agreementPct >= 80) +
         chip('Confidence', r.confidenceScore != null ? r.confidenceScore : '\u2014', r.confidenceScore >= 65) +
@@ -3798,7 +3821,7 @@ async function openRankDrill(ticker) {
         chip('FB Risk', r.falseBORisk != null ? r.falseBORisk : '\u2014', (r.falseBORisk||100) < 25, true) +
       '</div>' +
       '<div class="rk-sec-label">Engine Breakdown</div>' +
-      engBars +
+      (engBars || '<div class="rk-signal" style="color:var(--t3)">No engine breakdown stored for this row.</div>') +
       (posHtml || rskHtml ? (
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px">' +
           '<div><div class="rk-sec-label" style="margin-top:0">Signals</div>' + (posHtml || '<div class="rk-signal" style="color:var(--t3)">\u2014</div>') + '</div>' +

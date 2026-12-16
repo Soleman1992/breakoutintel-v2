@@ -350,23 +350,46 @@ class RankingOrchestrator {
 
         // Full record per stock (TTL 24h)
         await this.redis.setEx(REDIS_KEYS.stockRecord(r.ticker), STOCK_RECORD_TTL, record);
+        await this.redis.del(REDIS_KEYS.stockReject(r.ticker));
       }
 
       // Cache rejected stocks with reason (survives latest-run Redis clears)
       for (const r of rejected) {
         if (!r.ticker) continue;
+        const signal = r.signal === 'BUY' || r.signal === 'SELL' ? r.signal : 'WAIT';
+        const rejectReason = r.rejectReason || (r.tier === 'REJECT' ? 'tier_gate' : 'not_evaluated');
+        const signalWhy = r.signalWhy ||
+          `WAIT: ${rejectReason}${r.rejectDetail ? ` — ${r.rejectDetail}` : ''}`;
         const rejectRecord = JSON.stringify({
           ticker: r.ticker,
           category: r.category || null,
+          sector: r.sector || null,
           tier: r.tier || 'REJECT',
           consensusScore: r.consensusScore ?? null,
           direction: r.direction || null,
-          rejectReason: r.rejectReason || (r.tier === 'REJECT' ? 'tier_gate' : 'not_evaluated'),
+          signal,
+          signalWhy,
+          agreementCount: r.agreementCount ?? null,
+          agreementPct: r.agreementPct ?? null,
+          confidenceScore: r.confidenceScore ?? null,
+          institutionalProb: r.institutionalProb ?? null,
+          breakoutProb: r.breakoutProb ?? null,
+          falseBORisk: r.falseBORisk ?? null,
+          rejectReason,
+          rejectDetail: r.rejectDetail || null,
           runId,
           at: new Date().toISOString(),
         });
-        await this.redis.setEx(REDIS_KEYS.stockReject(r.ticker), STOCK_RECORD_TTL, rejectRecord);
+        const evaluatedReject = r.ok && r.consensusScore != null;
+        await this.redis.setEx(
+          REDIS_KEYS.stockReject(r.ticker),
+          STOCK_RECORD_TTL,
+          evaluatedReject ? JSON.stringify({ ...r, signal, signalWhy, rejectReason, rejected: true }) : rejectRecord
+        );
         await this.redis.hSet(REDIS_KEYS.rejects, r.ticker, rejectRecord);
+        // A ticker rejected by the latest scan must not keep serving a stale
+        // accepted snapshot from an earlier run.
+        await this.redis.del(REDIS_KEYS.stockRecord(r.ticker));
       }
       await this.redis.expire(REDIS_KEYS.rejects, STOCK_RECORD_TTL);
 
@@ -702,6 +725,23 @@ class RankingOrchestrator {
     if (!this.redis?.isReady) return [];
 
     try {
+      // WAIT rows are stocks the latest scan rejected, kept in the rejects
+      // hash rather than a sorted set. Return them with the same row shape so
+      // the UI can show why each one is not actionable.
+      if (tier === 'WAIT' || tier === 'REJECT') {
+        const rows = await this.getRejects({ category, limit: 1000 });
+        return rows
+          .filter(r => r.consensusScore == null || r.consensusScore >= minScore)
+          .slice(0, Math.max(0, limit))
+          .map(r => ({
+            ...r,
+            tier: r.tier || 'REJECT',
+            rejected: true,
+            signal: 'WAIT',
+            signalWhy: r.signalWhy || `WAIT: ${r.rejectReason || 'not_evaluated'}`,
+          }));
+      }
+
       const key = category ? REDIS_KEYS.rankCategory(category)
                 : tier     ? REDIS_KEYS.rankTier(tier)
                 :            REDIS_KEYS.rankAll;
@@ -731,7 +771,9 @@ class RankingOrchestrator {
     if (!this.redis?.isReady) return null;
     try {
       const raw = await this.redis.get(REDIS_KEYS.stockRecord(ticker));
-      return raw ? JSON.parse(raw) : null;
+      if (raw) return JSON.parse(raw);
+      const rejected = await this.redis.get(REDIS_KEYS.stockReject(ticker));
+      return rejected ? JSON.parse(rejected) : null;
     } catch (e) { return null; }
   }
 

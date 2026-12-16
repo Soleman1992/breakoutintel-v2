@@ -5,9 +5,10 @@
  *
  * Pipeline (in order):
  *   1. Direction gate     — need ≥3/5 engines aligned; fail = REJECT
- *   2. Confidence weight  — effective_score = engine.score × engine.confidence
+ *   2. Confidence weight  — confidence weights each engine's vote (never a
+ *                           multiplier on its directional score)
  *   3. Decorrelation      — shrink lux+emavol combined weight when scores converge
- *   4. Consensus score    — weighted blend of effective scores (0-100)
+ *   4. Consensus score    — symmetric directional blend (0-100)
  *   5. Six metrics        — agreement%, confidence, inst.prob, trend-cont, breakout, FB-risk
  *   6. Tier assignment    — absolute quality floors + run-relative score
  *                            percentiles (calibrated per scan by the
@@ -99,11 +100,11 @@ class ConsensusEngine {
 
     const agreementCount = dominant === 'long' ? longVotes : shortVotes;
 
-    // ── Step 2: Confidence-weighted effective scores ─────────────────────────
-    const weighted = engineResults.map(e => ({
-      ...e,
-      effectiveScore: Math.round(e.score * Math.min(1, Math.max(0, e.confidence))),
-    }));
+    // ── Step 2: Confidence is a vote weight, never a score multiplier ─────────
+    // Engine confidence reflects data depth (bars/252), not directional
+    // certainty. Multiplying it into the raw score deflated longs and inflated
+    // shorts asymmetrically, so it now weights each engine's vote instead.
+    const weighted = engineResults;
 
     // ── Step 3: Decorrelation shrinkage ──────────────────────────────────────
     const weights = this._applyDecorrelation({ ...BASE_WEIGHTS }, weighted);
@@ -122,6 +123,17 @@ class ConsensusEngine {
 
     // ── Step 8: Explainability ───────────────────────────────────────────────
     const explain = this._buildExplain(engineResults, dominant, metrics, tier, ticker);
+    const signal = this._actionFor(tier, dominant);
+    const signalWhy = this._signalWhy({
+      ok: true,
+      tier,
+      direction: dominant,
+      consensusScore,
+      agreementCount,
+      confidenceScore: metrics.confidenceScore,
+      falseBORisk: metrics.falseBORisk,
+      explain,
+    });
 
     return {
       ok:            true,
@@ -132,6 +144,8 @@ class ConsensusEngine {
       consensusScore,
       tier,
       direction:     dominant,
+      signal,
+      signalWhy,
 
       // Agreement
       agreementCount,
@@ -201,19 +215,18 @@ class ConsensusEngine {
     let totalW = 0;
 
     for (const e of weighted) {
-      const w = weights[e.engine] ?? 0.20;
+      // Confidence is data depth (bars/252), so use it to weight this engine's
+      // vote rather than scaling its directional score. Raw engine scores are
+      // bullish-conviction scores (high = long, low = short).
+      const confidence = Math.min(1, Math.max(0, Number(e.confidence) || 0));
+      const w = (weights[e.engine] ?? 0.20) * confidence;
+      if (w <= 0) continue;
 
-      // Engine scores are bullish-conviction scores (high = strong long setup,
-      // low = strong short setup). Convert each engine's score into conviction
-      // for its OWN direction before checking agreement. Previously only engines
-      // opposing the dominant direction were flipped, which crushed every
-      // aligned short setup: 5/5 bearish engines with scores 6-46 produced a
-      // consensus of ~19 instead of ~75, so all-short scans could never tier.
-      const ownConviction = e.direction === 'short'
-        ? 100 - e.effectiveScore
-        : e.effectiveScore;
+      const rawScore = Math.min(100, Math.max(0, Number(e.score) || 0));
+      const ownConviction = e.direction === 'short' ? 100 - rawScore : rawScore;
 
-      // Engines opposing the dominant direction contribute a penalty.
+      // Engines opposing the dominant direction contribute their own
+      // conviction on the dominant side's 0-100 scale (a symmetric penalty).
       const contribution = (e.direction === dominant || e.direction === 'neutral')
         ? ownConviction
         : 100 - ownConviction;
@@ -221,7 +234,7 @@ class ConsensusEngine {
       totalW += w;
     }
 
-    return Math.max(0, Math.min(100, Math.round(totalW > 0 ? score / totalW : score)));
+    return Math.max(0, Math.min(100, Math.round(totalW > 0 ? score / totalW : 0)));
   }
 
   // ── Step 5 helper: six probability metrics ────────────────────────────────────
@@ -368,58 +381,92 @@ class ConsensusEngine {
     const aligned  = results.filter(e => e.direction === dominant);
     const opposing = results.filter(e => e.direction !== dominant && e.direction !== 'neutral');
 
-    // Map known flags to human-readable signal strings
-    const POSITIVE_SIGNALS = [
-      ['ema_stack_full',                  'Full EMA stack aligned (20 > 50 > 100 > 200)'],
-      ['strong_accumulation',             'Strong accumulation: U/D volume ratio ≥ 2×'],
-      ['obv_rising',                      'OBV trending up — institutional accumulation'],
-      ['squeeze_fire',                    'AlgoAlpha: volatility squeeze fired'],
-      ['kama_accelerating',               'AlgoAlpha: adaptive trend accelerating'],
-      ['dual_tf_momentum_expansion',      'AlgoAlpha: momentum expansion confirmed on 2 TFs'],
+    // Direction-neutral flag catalogue. Bullish flags support BUY and are
+    // counter-evidence for SELL; bearish flags support SELL and are risks for
+    // BUY. Risk flags are adverse regardless of direction.
+    const BULLISH_SIGNALS = [
       ['bullish_bos',                     'ChartPrime: bullish Break of Structure'],
-      ['displacement_candle',             'ChartPrime: displacement candle on BOS'],
+      ['full_mtf_bullish_alignment',      'TrendSpider: all 3 timeframes bullish aligned'],
+      ['strong_bull_market_structure',    'Strong bull structure: consistent HH + HL sequence'],
+      ['bullish_fvg_present',             'ChartPrime: bullish fair value gap (imbalance)'],
       ['bullish_liquidity_sweep',         'ChartPrime: bullish liquidity sweep (stop hunt)'],
-      ['price_in_order_block',            'ChartPrime: price retesting order block'],
+      ['bull_market_structure',           'Bullish market structure: HH + HL sequence'],
+      ['bull_structure',                  'Bullish structure: higher highs and higher lows'],
+      ['ema_stack_full',                  'Full EMA stack aligned (20 > 50 > 100 > 200)'],
+      ['ema_stack_partial',               'EMA stack partially aligned bullish'],
+      ['price_above_all_ema',             'Price above all EMAs'],
+      ['all_slopes_rising',               'All EMA slopes rising'],
+      ['obv_rising',                      'OBV trending up — institutional accumulation'],
+      ['strong_accumulation',             'Strong accumulation: U/D volume ratio ≥ 2×'],
       ['strong_institutional_volume',     'ChartPrime: strong institutional volume at level'],
       ['accumulation_footprint',          'ChartPrime: accumulation volume footprint'],
-      ['full_mtf_bullish_alignment',      'TrendSpider: all 3 timeframes bullish aligned'],
+      ['price_in_order_block',            'ChartPrime: price retesting order block'],
+      ['holding_above_ob',                'Price holding above order block'],
+      ['displacement_candle',             'ChartPrime: displacement candle on BOS'],
+      ['squeeze_fire',                    'AlgoAlpha: volatility squeeze fired'],
+      ['kama_accelerating',               'AlgoAlpha: adaptive trend accelerating'],
+      ['strong_kama_acceleration',        'AlgoAlpha: strong KAMA acceleration'],
+      ['dual_tf_momentum_expansion',      'AlgoAlpha: momentum expansion confirmed on 2 TFs'],
+      ['expanding_bullish',               'Volatility expanding bullish'],
       ['vcp_tight_base',                  'TrendSpider: VCP tight base detected'],
       ['decisive_breakout',               'TrendSpider: decisive breakout above range'],
+      ['20d_high_breakout',               'Breakout above 20-day high'],
+      ['50d_high_breakout',               'Breakout above 50-day high'],
+      ['52wk_high_breakout',              'Breakout above 52-week high'],
       ['near_52wk_high',                  'Near 52-week high — relative strength leader'],
-      ['strong_bull_market_structure',    'Strong bull structure: consistent HH + HL sequence'],
       ['strong_trend_persistence',        'LuxAlgo: trend persisted 15+ bars'],
       ['supertrend_bullish',              'LuxAlgo: SuperTrend direction bullish'],
       ['ema20_pullback_hold',             'EMA+Vol: pullback to EMA20 held — continuation signal'],
       ['ema50_pullback_hold',             'EMA+Vol: pullback to EMA50 held — healthy trend'],
       ['volume_surge_2x',                 'Breakout volume surge ≥ 2× average'],
+      ['volume_above_avg',                'Volume above average'],
       ['tight_base',                      'Consolidation base tighter than 80% of prior range'],
-      ['bullish_fvg_present',             'ChartPrime: bullish fair value gap (imbalance)'],
+      ['breakout_hold',                   'Breakout level holding'],
+    ];
+
+    const BEARISH_SIGNALS = [
+      ['full_mtf_bearish_alignment',      'TrendSpider: all 3 timeframes bearish aligned'],
+      ['strong_bear_market_structure',    'Strong bear structure: consistent LL + LH sequence'],
+      ['bear_structure',                  'Bearish structure: lower highs and lower lows'],
+      ['bear_market_structure',           'Bearish market structure: LL + LH sequence'],
+      ['bearish_bos',                     'ChartPrime: bearish Break of Structure'],
+      ['bearish_fvg',                     'ChartPrime: bearish fair value gap (imbalance)'],
+      ['bearish_liquidity_sweep',         'ChartPrime: bearish liquidity sweep'],
+      ['below_ema50',                     'Price below EMA50 — bearish trend structure'],
+      ['below_ema20_above_ema50',         'Price below EMA20 — short-term momentum weak'],
+      ['liquidity_sweep_low',             'Liquidity swept below prior swing lows'],
     ];
 
     const RISK_SIGNALS = [
       ['volume_fail',                     'Breakout lacks volume confirmation (volume_fail)'],
       ['breakout_volume_fail',            'TrendSpider: breakout-volume penalty applied'],
-      ['score_capped_volume_fail',        'EMA+Vol score capped at 60: no volume confirmation'],
+      ['score_capped_volume_fail',        'EMA+Vol score capped: no volume confirmation'],
       ['dead_volatility',                 'ATR in dead-volatility zone (<30th percentile)'],
       ['extreme_volatility',              'ATR in extreme-volatility zone (>95th percentile)'],
       ['weekly_daily_conflict',           'Weekly and Daily trend in conflict'],
       ['ob_invalidated',                  'Order block zone invalidated'],
-      ['bear_market_structure',           'Bearish market structure: LL + LH sequence'],
       ['momentum_decelerating',           'AlgoAlpha: momentum decelerating'],
+      ['kama_decelerating',               'AlgoAlpha: KAMA decelerating'],
       ['mtf_conflict',                    'Multi-timeframe conflict detected'],
-      ['bearish_bos',                     'ChartPrime: bearish Break of Structure'],
-      ['bearish_liquidity_sweep',         'ChartPrime: bearish liquidity sweep'],
       ['subscore_penalty_cap',            'LuxAlgo: sub-score penalty cap triggered'],
+      ['choppy_structure',                'Choppy structure — no clean trend'],
+      ['in_squeeze',                      'Volatility squeeze — no expansion yet'],
+      ['volume_contraction',              'Volume contraction — weak participation'],
+      ['clean_rejection',                 'Price rejected at prior swing level'],
     ];
 
-    const positiveSignals = POSITIVE_SIGNALS
+    const supportDefs = dominant === 'short' ? BEARISH_SIGNALS : BULLISH_SIGNALS;
+    const counterDefs = dominant === 'short' ? BULLISH_SIGNALS : BEARISH_SIGNALS;
+
+    const positiveSignals = supportDefs
       .filter(([flag]) => flagSet.has(flag))
       .map(([, label]) => label)
       .slice(0, 6);
 
-    const riskSignals = RISK_SIGNALS
-      .filter(([flag]) => flagSet.has(flag))
-      .map(([, label]) => label);
+    const riskSignals = [
+      ...counterDefs.filter(([flag]) => flagSet.has(flag)).map(([, label]) => label),
+      ...RISK_SIGNALS.filter(([flag]) => flagSet.has(flag)).map(([, label]) => label),
+    ];
 
     // Auto-add metric-based risk statements
     if (metrics.falseBORisk >= 40 && !riskSignals.length) {
@@ -444,6 +491,59 @@ class ConsensusEngine {
       : ' All engines aligned.';
     return `${t}Tier ${tier}. ${aligned.length}/5 engines agree (${eng}).${opp} ` +
            `Breakout prob: ${metrics.breakoutProb}. False-breakout risk: ${metrics.falseBORisk}.`;
+  }
+
+  // ── Action tag + plain-language rationale ────────────────────────────────────
+
+  /** Map the backend's final tier and direction to the user-facing action tag. */
+  _actionFor(tier, direction) {
+    if (!tier || tier === 'REJECT') return 'WAIT';
+    if (direction === 'long') return 'BUY';
+    if (direction === 'short') return 'SELL';
+    return 'WAIT';
+  }
+
+  /** Build the one-line "why" shown with BUY / SELL / WAIT. */
+  _signalWhy(rec, opts = {}) {
+    if (!rec) return '';
+
+    if (rec.ok === false) {
+      const reason = rec.rejectReason || 'not_evaluated';
+      const detail = String(rec.rejectDetail || '').trim();
+      return `WAIT: ${reason}${detail ? ` — ${detail}` : ''}`;
+    }
+
+    const signal = this._actionFor(rec.tier, rec.direction);
+    const explain = rec.explain || {};
+    const support = (explain.positiveSignals || []).slice(0, 2);
+    const risks = (explain.riskSignals || []).slice(0, 2);
+    const conf = rec.confidenceScore != null ? `, confidence ${rec.confidenceScore}%` : '';
+
+    if (signal === 'WAIT') {
+      let reason;
+      const cutoffs = opts.cutoffs;
+      if (cutoffs && rec.consensusScore != null && rec.consensusScore < cutoffs.C) {
+        reason = `consensus ${rec.consensusScore} is below this scan's Tier C cutoff (${cutoffs.C})`;
+      } else if (rec.rejectReason && rec.rejectReason !== 'tier_gate') {
+        reason = rec.rejectDetail || rec.rejectReason.replace(/_/g, ' ');
+      } else if (rec.rejectDetail) {
+        reason = rec.rejectDetail;
+      } else {
+        reason = 'setup does not clear the tier quality floors for this scan';
+      }
+      const lean = rec.direction && rec.direction !== 'neutral' ? `; engines lean ${rec.direction}` : '';
+      let text = `WAIT: ${reason}. Consensus ${rec.consensusScore ?? 0}/100, ` +
+        `agreement ${rec.agreementCount ?? 0}/5${conf}${lean}.`;
+      if (risks.length) text += ` Main risks: ${risks.join('; ')}.`;
+      return text;
+    }
+
+    const side = signal === 'BUY' ? 'bullish' : 'bearish';
+    let text = `${signal} (Tier ${rec.tier}): ${rec.agreementCount ?? 0}/5 engines agree on the ${side} side — ` +
+      `consensus ${rec.consensusScore}/100${conf}.`;
+    if (support.length) text += ` Support: ${support.join('; ')}.`;
+    if (risks.length) text += ` Risks: ${risks.join('; ')}.`;
+    return text;
   }
 
   // ── Run-relative tier calibration ────────────────────────────────────────────
@@ -513,7 +613,7 @@ class ConsensusEngine {
           break;
         }
       }
-      return this._retier(r, tier);
+      return this._retier(r, tier, { cutoffs });
     });
 
     return {
@@ -527,13 +627,13 @@ class ConsensusEngine {
     };
   }
 
-  /** Copy a record with a new tier, consistent rejected flag and summary. */
-  _retier(record, tier) {
+  /** Copy a record with a new tier, action tag and consistent rationale. */
+  _retier(record, tier, meta = {}) {
     if (!record) return record;
+    // Non-evaluated records pass through calibration untouched.
+    if (record.ok === false) return record;
+
     const nextTier = tier || 'REJECT';
-    if (record.tier === nextTier && record.rejected === (nextTier === 'REJECT')) {
-      return record;
-    }
     const patched = {
       ...record,
       tier:     nextTier,
@@ -545,6 +645,21 @@ class ConsensusEngine {
         summary: patched.explain.summary.replace(/Tier [A-Z]+/, `Tier ${nextTier}`),
       };
     }
+    if (nextTier === 'REJECT') {
+      if (meta.cutoffs && record.consensusScore != null && record.consensusScore < meta.cutoffs.C) {
+        patched.rejectReason = 'score_below_cutoff';
+        patched.rejectDetail = `consensus ${record.consensusScore} below Tier C cutoff ${meta.cutoffs.C}`;
+      } else if (!patched.rejectReason || patched.rejectReason === 'tier_gate') {
+        patched.rejectReason = 'quality_floor';
+        patched.rejectDetail = patched.rejectDetail ||
+          'agreement, false-breakout-risk or confidence floors not met for this run';
+      }
+    } else {
+      delete patched.rejectReason;
+      delete patched.rejectDetail;
+    }
+    patched.signal = this._actionFor(nextTier, record.direction);
+    patched.signalWhy = this._signalWhy(patched, meta);
     return patched;
   }
 
@@ -560,6 +675,8 @@ class ConsensusEngine {
       consensusScore:  0,
       tier:            'REJECT',
       direction:       'neutral',
+      signal:          'WAIT',
+      signalWhy:       `WAIT: ${reason}${detail ? ` — ${detail}` : ''}`,
       agreementCount:  0,
       agreementPct:    0,
       confidenceScore: 0,
