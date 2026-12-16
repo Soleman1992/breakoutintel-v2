@@ -75,13 +75,17 @@ app.use(helmet({
 }));
 app.use(compression());
 
-// Same-origin dashboard needs no CORS. Only origins explicitly listed in
-// CORS_ORIGIN (comma-separated) may make browser cross-origin calls; an unset
-// value denies cross-origin access instead of allowing every site.
-const corsOrigins = (process.env.CORS_ORIGIN || '')
-  .split(',')
-  .map(s => s.trim())
-  .filter(Boolean);
+// Same-origin dashboard needs no CORS. The public GitHub Pages dashboard is
+// cross-origin, so it is allowed by default; CORS_ORIGIN can add more origins
+// (comma-separated). No other site is granted browser access.
+const DEFAULT_CORS_ORIGINS = ['https://soleman1992.github.io'];
+const corsOrigins = Array.from(new Set([
+  ...DEFAULT_CORS_ORIGINS,
+  ...(process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean),
+]));
 app.use(cors({
   origin(origin, callback) {
     if (!origin) return callback(null, true);                 // same-origin / curl
