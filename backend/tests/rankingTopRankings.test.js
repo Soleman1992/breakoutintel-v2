@@ -78,4 +78,47 @@ describe('getTopRankings', () => {
       key: 'rankings:tier:A', start: 0, stop: 1, options: { REV: true },
     });
   });
+
+  test('WAIT tier returns rejected rows tagged WAIT', async () => {
+    const orch = Object.create(RankingOrchestrator.prototype);
+    orch.redis = {
+      isReady: true,
+      async hGetAll() {
+        return {
+          SPLIT: JSON.stringify({
+            ticker: 'SPLIT', consensusScore: null, direction: null,
+            rejectReason: 'direction_gate', signal: 'WAIT', signalWhy: 'WAIT: direction_gate',
+          }),
+          LOW: JSON.stringify({
+            ticker: 'LOW', consensusScore: 40, direction: 'long',
+            rejectReason: 'score_below_cutoff', signal: 'WAIT',
+            signalWhy: 'WAIT: consensus 40 below cutoff',
+          }),
+        };
+      },
+    };
+
+    const rows = await orch.getTopRankings({ tier: 'WAIT', limit: 10 });
+    assert.deepEqual(rows.map(r => r.ticker), ['LOW', 'SPLIT']);
+    assert.ok(rows.every(r => r.signal === 'WAIT' && r.rejected === true));
+    assert.match(rows[0].signalWhy, /^WAIT:/);
+  });
+
+  test('getStockConsensus falls back to the rejected snapshot', async () => {
+    const orch = Object.create(RankingOrchestrator.prototype);
+    orch.redis = {
+      isReady: true,
+      async get(key) {
+        if (key === 'stock:LOW:consensus') return null;
+        if (key === 'stock:LOW:rejected') {
+          return JSON.stringify({ ticker: 'LOW', tier: 'REJECT', signal: 'WAIT', signalWhy: 'WAIT: low score' });
+        }
+        return null;
+      },
+    };
+
+    const row = await orch.getStockConsensus('LOW');
+    assert.equal(row.tier, 'REJECT');
+    assert.equal(row.signal, 'WAIT');
+  });
 });
