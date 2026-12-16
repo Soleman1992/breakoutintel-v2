@@ -1,7 +1,7 @@
 /**
  * ScannerService v6 — Professional NSE Scanner Engine
- * Universe: 346 stocks (Nifty500 + F&O + Midcap + Smallcap + liquid penny), liquidity-filtered
- * Scanners: 18 technical strategies (Yahoo OHLCV) + 5 NSE-data strategies
+ * Universe: 1,000 stocks (Nifty 500 + F&O + Midcap + Smallcap + liquid micro caps), liquidity-filtered
+ * Scanners: 16 technical detectors (Yahoo OHLCV) + 5 NSE-data strategies
  *   (Bulk Deal, Block Deal, Delivery Volume, Institutional Accumulation via real NSE bhav copy/deals,
  *    Corporate Announcement Alerts, Market Breadth)
  * Stats: total scanned, matches, duration, last scan time, universe before/after liquidity filter
@@ -17,19 +17,28 @@ const YAHOO_HEADERS = {
 
 const CACHE_KEY   = 'scanner:results:v5';
 const CACHE_KEY_META = 'scanner:meta:v5';
-const CACHE_TTL   = parseInt(process.env.SCAN_INTERVAL_MS || '300000') / 1000; // default 5 min
+// Per-stock RS/price data for every liquid stock scanned (not only signals),
+// so RS/sector/industry leaderboards cover the full universe.
+const CACHE_KEY_UNIVERSE = 'scanner:universe:v5';
+// Cache must outlive a full scan (live scans take ~224s) or every request
+// expires it and kicks another scan. Decoupled from the WebSocket broadcast
+// interval, which may be much shorter.
+const CACHE_TTL_MS = parseInt(process.env.SCAN_CACHE_TTL_MS || '600000', 10);
+const CACHE_TTL   = Math.max(60, Math.ceil(CACHE_TTL_MS / 1000)); // seconds
 
 class ScannerService {
   constructor(redisClient, nseDataService = null) {
     this.redis       = redisClient;
     this.nseData     = nseDataService; // NSEDataService instance — may be null
     this.lastResults = [];
+    this._universeRS = [];   // RS/price row for every liquid stock in the last scan
     this.scanUniverse = this._applyLiquidityFilter(UNIVERSE);
     this.lastMeta    = {
       totalScanned: 0, totalMatches: 0, duration: 0, lastScanAt: null,
       universeSizeBefore: UNIVERSE.length,
       universeSizeAfter:  this.scanUniverse.length,
       universeStats: UNIVERSE_STATS,
+      breadth: null,
     };
   }
 
@@ -503,19 +512,54 @@ class ScannerService {
   // ══════════════════════════════════════════════════════════════════════════
   // MAIN SCAN
   // ══════════════════════════════════════════════════════════════════════════
+  // Non-blocking entry point. Every /scanner/* route awaits this.
+  //
+  // It used to run the full ~50s scan synchronously on a cold cache, so the FIRST
+  // request to any scanner endpoint after a Render cold-start (the free tier spins
+  // down when idle) hung until the scan finished and the client timed out —
+  // "Data unavailable — signal timed out" on breakout, volume, bulk and block
+  // deals. An HTTP handler must never block on a 50s job.
+  //
+  // Now: a warm cache returns instantly (unchanged); a cold cache kicks the scan
+  // off in the BACKGROUND (once — guarded by _scanning) and returns whatever we
+  // have right now. The very first call returns [] and the frontend's 45s poll
+  // picks up the fresh results a moment later; every call after that is instant.
   async runScan() {
     const cached = await this._get(CACHE_KEY);
     const cachedMeta = await this._get(CACHE_KEY_META);
     if (cached) {
       this.lastResults = JSON.parse(cached);
       if (cachedMeta) this.lastMeta = JSON.parse(cachedMeta);
+      if (!this._universeRS.length) {
+        const cachedUniverse = await this._get(CACHE_KEY_UNIVERSE);
+        if (cachedUniverse) {
+          try { this._universeRS = JSON.parse(cachedUniverse); } catch { /* rebuild on next scan */ }
+        }
+      }
       return this.lastResults;
     }
 
+    if (!this._scanning) {
+      this._scanning = true;
+      this._runFullScan()
+        .catch(e => console.warn('[Scanner] background scan failed: ' + e.message))
+        .finally(() => { this._scanning = false; });
+    }
+    return this.lastResults;   // stale or [] — never blocks the request
+  }
+
+  // The heavy full scan. Runs in the background via runScan(); never awaited by
+  // an HTTP handler. Callers that genuinely need to force a synchronous scan
+  // (e.g. a scheduled job) can await this directly.
+  async _runFullScan() {
     const startTime = Date.now();
     console.log(`[Scanner] Starting full scan — ${this.scanUniverse.length} stocks (liquidity-filtered from ${UNIVERSE.length})`);
     const results = [];
+    const universeRows = [];
     let scanned = 0;
+    let advCount = 0, decCount = 0, unchCount = 0, breadthTotal = 0;
+    let newHighCount = 0, newLowCount = 0;
+    let nearHighCount = 0, nearLowCount = 0, totalVolumeAll = 0;
 
     // Fetch benchmark (Nifty 50)
     let niftyCloses = [];
@@ -583,9 +627,31 @@ class ScannerService {
         const vols    = bars.map(b=>b.volume||0);
         const last    = bars[bars.length-1];
         const prev    = bars[bars.length-2]||last;
+
+        // True breadth across every stock with usable prices — not just the
+        // subset that generated a signal. Counted before the liquidity gate so
+        // /market/breadth reflects the full scanned universe.
+        const dayChg = prev.close ? ((last.close - prev.close) / prev.close) * 100 : 0;
+        if      (dayChg >  0.05) advCount++;
+        else if (dayChg < -0.05) decCount++;
+        else                     unchCount++;
+        breadthTotal++;
+
         const vr      = this._round(this._volRatio(vols, bars.length-1), 1);
         const hi52    = Math.max(...bars.map(b=>b.high));
         const lo52    = Math.min(...bars.map(b=>b.low));
+        // True 52-week high/low: today's close versus the prior 252 sessions,
+        // not merely "within 1% of the range high". Near-high/low are separate.
+        if (bars.length >= 252) {
+          const prior = bars.slice(-253, -1);
+          const priorHi = Math.max(...prior.map(b=>b.high));
+          const priorLo = Math.min(...prior.map(b=>b.low));
+          if (last.close >= priorHi) newHighCount++;
+          if (last.close <= priorLo) newLowCount++;
+        }
+        if (hi52 && last.close >= hi52 * 0.99) nearHighCount++;
+        if (lo52 && last.close <= lo52 * 1.01) nearLowCount++;
+        totalVolumeAll += (last.volume || 0);
         const prox52w = this._round((1-(hi52-last.close)/hi52)*100, 1);
         const rs      = this._rsScore(closes, niftyCloses);
         const priceStrength = this._priceStrength(bars, closes);
@@ -594,6 +660,29 @@ class ScannerService {
         // Liquidity gate — exclude illiquid stocks even if a pattern matches
         const turnoverLakhs = turnoverMap[stockMeta.sym.replace('.NS','')] ?? null;
         if (!this._passesRuntimeLiquidity(stockMeta, avgVol, turnoverLakhs)) continue;
+
+        const sym = stockMeta.sym.replace('.NS','');
+        const cmp  = this._round(last.close);
+        const chg  = this._round(((last.close-prev.close)/prev.close)*100);
+
+        // Strict breakout definition: today's close above the prior 20-session
+        // high (today excluded). Used by getBreakoutAlerts so volume-surge-only
+        // rows are no longer presented as breakouts.
+        const prior20High = bars.length >= 21
+          ? Math.max(...bars.slice(-21, -1).map(b => b.high))
+          : null;
+        const breakoutNew = prior20High != null && last.close > prior20High;
+
+        // Full-universe RS row — lets leaderboards rank every liquid stock,
+        // not only the subset that triggered a technical signal.
+        universeRows.push({
+          sym, name: stockMeta.name, sector: stockMeta.sector,
+          industry: stockMeta.industry, cap: stockMeta.cap,
+          rs, priceStrength, cmp, chg,
+          vol: vr, proximity52w: prox52w,
+          hi52w: this._round(hi52), lo52w: this._round(lo52),
+          strat: null, cat: null, conf: null,
+        });
 
         const hasRecentEarnings = recentEarningsSymbols.has(stockMeta.sym.replace('.NS',''));
 
@@ -633,14 +722,14 @@ class ScannerService {
         if (conf < 4) continue;
 
         results.push({
-          sym:          stockMeta.sym.replace('.NS',''),
+          sym,
           name:         stockMeta.name,
           sector:       stockMeta.sector,
           industry:     stockMeta.industry,
           cap:          stockMeta.cap,
           foStock:      stockMeta.foStock,
-          cmp:          this._round(last.close),
-          chg:          this._round(((last.close-prev.close)/prev.close)*100),
+          cmp,
+          chg,
           vol:          vr,
           avgVolume:    avgVol,
           curVolume:    last.volume||0,
@@ -665,6 +754,8 @@ class ScannerService {
           hi52w:        this._round(hi52),
           lo52w:        this._round(lo52),
           proximity52w: prox52w,
+          prior20High:  prior20High != null ? this._round(prior20High) : null,
+          breakoutNew,
           ...lvl,
           conf,
           scannedAt:    Date.now(),
@@ -683,26 +774,45 @@ class ScannerService {
       universeSizeBefore: UNIVERSE.length,
       universeSizeAfter:  this.scanUniverse.length,
       universeStats: UNIVERSE_STATS,
+      breadth: {
+        advances:  advCount,
+        declines:  decCount,
+        unchanged: unchCount,
+        total:     breadthTotal,
+        newHigh:   newHighCount,
+        newLow:    newLowCount,
+        nearHigh52w: nearHighCount,
+        nearLow52w:  nearLowCount,
+        totalVolume: totalVolumeAll,
+        deadBandPct: 0.05,
+        coveragePct: scanned > 0 ? Math.round((breadthTotal / scanned) * 100) : 0,
+      },
       duration:     duration,
       lastScanAt:   new Date().toISOString(),
     };
 
     await this._set(CACHE_KEY, CACHE_TTL, JSON.stringify(results));
     await this._set(CACHE_KEY_META, CACHE_TTL, JSON.stringify(scanMeta));
+    await this._set(CACHE_KEY_UNIVERSE, CACHE_TTL, JSON.stringify(universeRows));
     this.lastResults = results;
     this.lastMeta    = scanMeta;
+    this._universeRS = universeRows;
 
 
-    console.log(`[Scanner] Done — ${results.length} signals from ${scanned}/${this.scanUniverse.length} stocks in ${(duration/1000).toFixed(1)}s`);
+    console.log(`[Scanner] Done — ${results.length} signals from ${scanned}/${this.scanUniverse.length} stocks in ${(duration/1000).toFixed(1)}s` +
+      ` | universe RS rows: ${universeRows.length}`);
     return results;
   }
 
   async invalidateCache() {
     await this._del(CACHE_KEY);
     await this._del(CACHE_KEY_META);
+    await this._del(CACHE_KEY_UNIVERSE);
+    this._universeRS = [];
   }
 
   getMeta() { return this.lastMeta; }
+  getResults() { return this.lastResults; }
 
   // ── Derived views ──────────────────────────────────────────────────────────
   // NOTE: 'inst' (Institutional Accumulation) and 'delivery' (Delivery Volume
@@ -753,24 +863,35 @@ class ScannerService {
   }
 
   getBreakoutAlerts() {
+    // Strict: only stocks whose latest close is above the prior 20-session
+    // high. Category 'active' alone is not sufficient — it also contains pure
+    // volume surges (vol detector fires at 3×+ average volume without price
+    // breaking out), which are shown in the volume-alert feed instead.
     return this.lastResults
-      .filter(r=>r.cat==='active')
+      .filter(r=>r.breakoutNew === true)
       .sort((a,b)=>b.conf-a.conf)
       .map(r=>({
         sym:r.sym, name:r.name, sector:r.sector, industry:r.industry,
         alertType: r.stratName||r.strat,
         entry:r.entry, stop:r.stop, volRatio:r.vol, rs:r.rs,
         conf:r.conf, cmp:r.cmp, chg:r.chg, volConfirmed:r.volConfirmed,
-        scannedAt:r.scannedAt,
+        prior20High:r.prior20High, scannedAt:r.scannedAt,
       }));
   }
 
-  // RS Leaders — full universe ranking with:
-  //   rank        = overall RS rank (1 = strongest RS in entire result set)
+  // Rows used by RS/sector/industry leaderboards: every liquid stock in the
+  // last scan (full universe), falling back to signal rows if the universe
+  // cache is unavailable (e.g. immediately after a restart before a scan).
+  _leaderRows() {
+    return this._universeRS.length ? this._universeRS : this.lastResults;
+  }
+
+  // RS Leaders — full-universe ranking with:
+  //   rank        = overall RS rank (1 = strongest RS in the scanned universe)
   //   sectorRank  = rank within the stock's own sector by RS
   //   priceStrength = independent 52wk-range + 200EMA-distance score (1-99)
   getRSLeaders() {
-    const sorted = [...this.lastResults].sort((a,b)=>b.rs-a.rs);
+    const sorted = [...this._leaderRows()].sort((a,b)=>b.rs-a.rs);
 
     // Sector rank: group by sector, sort each group by rs desc
     const sectorRankMap = {}; // sym -> sectorRank
@@ -797,11 +918,18 @@ class ScannerService {
 
   getSectorLeaders() {
     const sectorMap = {};
-    for (const r of this.lastResults) {
+    for (const r of this._leaderRows()) {
       if (!sectorMap[r.sector]) sectorMap[r.sector] = { stocks:[], totalRS:0, count:0 };
       sectorMap[r.sector].stocks.push(r);
       sectorMap[r.sector].totalRS += r.rs;
       sectorMap[r.sector].count++;
+    }
+    // Signal counts come from the actual signal set (universe rows have cat=null).
+    const signalCounts = {};
+    for (const r of this.lastResults) {
+      if (!signalCounts[r.sector]) signalCounts[r.sector] = { active:0, mom:0 };
+      if (r.cat === 'active') signalCounts[r.sector].active++;
+      if (r.cat === 'mom')    signalCounts[r.sector].mom++;
     }
     return Object.entries(sectorMap)
       .map(([sector, d]) => ({
@@ -809,23 +937,28 @@ class ScannerService {
         avgRS:     this._round(d.totalRS/d.count, 1),
         stockCount: d.count,
         topStock:  d.stocks.sort((a,b)=>b.rs-a.rs)[0]?.sym||'',
-        activeBreakouts: d.stocks.filter(s=>s.cat==='active').length,
-        momentum:  d.stocks.filter(s=>s.cat==='mom').length,
+        activeBreakouts: signalCounts[sector]?.active || 0,
+        momentum:  signalCounts[sector]?.mom || 0,
       }))
       .sort((a,b)=>b.avgRS-a.avgRS);
   }
 
   // Industry Group Leaders — same as sector leaders but grouped by `industry`.
-  // NOTE: only covers industries represented in lastResults (i.e. industries
-  // that had at least one stock match a technical scanner during the main
-  // scan). Industries with zero matching stocks will not appear here.
+  // Covers every industry represented in the scanned universe; signal counts
+  // (active/momentum) still refer to matched stocks only.
   getIndustryLeaders() {
     const industryMap = {};
-    for (const r of this.lastResults) {
+    for (const r of this._leaderRows()) {
       if (!industryMap[r.industry]) industryMap[r.industry] = { stocks:[], totalRS:0, count:0 };
       industryMap[r.industry].stocks.push(r);
       industryMap[r.industry].totalRS += r.rs;
       industryMap[r.industry].count++;
+    }
+    const signalCounts = {};
+    for (const r of this.lastResults) {
+      if (!signalCounts[r.industry]) signalCounts[r.industry] = { active:0, mom:0 };
+      if (r.cat === 'active') signalCounts[r.industry].active++;
+      if (r.cat === 'mom')    signalCounts[r.industry].mom++;
     }
     return Object.entries(industryMap)
       .map(([industry, d]) => ({
@@ -834,8 +967,8 @@ class ScannerService {
         avgRS:     this._round(d.totalRS/d.count, 1),
         stockCount: d.count,
         topStock:  d.stocks.sort((a,b)=>b.rs-a.rs)[0]?.sym||'',
-        activeBreakouts: d.stocks.filter(s=>s.cat==='active').length,
-        momentum:  d.stocks.filter(s=>s.cat==='mom').length,
+        activeBreakouts: signalCounts[industry]?.active || 0,
+        momentum:  signalCounts[industry]?.mom || 0,
       }))
       .sort((a,b)=>b.avgRS-a.avgRS);
   }
@@ -1002,11 +1135,32 @@ class ScannerService {
     return { ok: true, data: filtered, source: result.source, total: filtered.length };
   }
 
-  // Market Breadth Dashboard — real NSE advance/decline data (passthrough)
+  // Market Breadth Dashboard — derived from the full Yahoo scan (not NSE).
+  // Uses the breadth counters collected across every priced stock, not just
+  // signal matches, so totals match totalScanned instead of totalMatches.
   async getMarketBreadthData() {
-    const guard = this._ensureNSE();
-    if (guard) return guard;
-    return this.nseData.getMarketBreadth();
+    const meta = this.lastMeta || {};
+    const b    = meta.breadth;
+
+    if (!b || !b.total) {
+      return {
+        ok: false,
+        data: null,
+        message: 'Scanner breadth warming up — check back in ~2 minutes',
+        source: 'Yahoo Finance · full scanner universe',
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        ...b,
+        stocksScanned: meta.totalScanned,
+        signalMatches: meta.totalMatches,
+        lastScanAt:    meta.lastScanAt,
+      },
+      source: 'Yahoo Finance · full scanner universe',
+    };
   }
 }
 

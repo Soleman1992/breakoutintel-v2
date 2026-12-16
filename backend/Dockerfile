@@ -1,16 +1,15 @@
-FROM node:20-alpine AS base
+FROM node:20-alpine
 WORKDIR /app
+ENV NODE_ENV=production
+ENV TZ=Asia/Kolkata
 
-# Install dependencies
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev && npm cache clean --force
 
-# Copy source
 COPY src/ ./src/
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:4000/health || exit 1
+  CMD wget --no-verbose --tries=1 --spider http://localhost:${PORT:-4000}/health || exit 1
 
 EXPOSE 4000
 CMD ["node", "src/index.js"]

@@ -264,10 +264,14 @@ class AlertsEngine {
       await this._persist(alert);
     }
 
-    // Sort by impact desc, urgency
+    // Sort by impact desc, urgency. Keep the previous snapshot when a cycle is
+    // deduplicated to zero: overwriting with [] made /alerts/breakout fall back
+    // to the (broken) DB query and display an empty list after every scan.
     alerts.sort((a, b) => b.impactScore - a.impactScore);
-    this._breakoutCache = alerts;
-    this._lastBreakoutAt = Date.now();
+    if (alerts.length) {
+      this._breakoutCache = alerts;
+      this._lastBreakoutAt = Date.now();
+    }
     return alerts;
   }
 
@@ -327,8 +331,12 @@ class AlertsEngine {
     }
 
     alerts.sort((a, b) => b.volRatio - a.volRatio);
-    this._volumeCache = alerts;
-    this._lastVolumeAt = Date.now();
+    // Same retention rule as breakout: an all-deduplicated cycle must not wipe
+    // the last useful snapshot.
+    if (alerts.length) {
+      this._volumeCache = alerts;
+      this._lastVolumeAt = Date.now();
+    }
     return alerts;
   }
 
@@ -398,36 +406,53 @@ class AlertsEngine {
   // PUBLIC — CACHED GETTERS (for REST API — no re-generation)
   // ══════════════════════════════════════════════════════════════════════════
 
-  getBreakoutAlerts()  { return this._breakoutCache; }
-  getVolumeAlerts()    { return this._volumeCache;   }
-  getNewsAlerts()      { return this._newsCache;     }
+  _liveOnly(list) {
+    if (!Array.isArray(list)) return [];
+    const now = Date.now();
+    return list.filter(a => !a.expiresAt || Date.parse(a.expiresAt) > now);
+  }
+
+  getBreakoutAlerts()  { this._breakoutCache = this._liveOnly(this._breakoutCache); return this._breakoutCache; }
+  getVolumeAlerts()    { this._volumeCache   = this._liveOnly(this._volumeCache);   return this._volumeCache;   }
+  getNewsAlerts()      { this._newsCache     = this._liveOnly(this._newsCache);     return this._newsCache;     }
 
   // ── Historical alerts from DB ─────────────────────────────────────────────
 
   async getHistoricalAlerts({ type, hours = 24, limit = 100 } = {}) {
     if (!this.db) return { ok: true, data: [], total: 0 };
     try {
-      const params = [hours, limit];
-      const typeFilter = type ? `AND alert_type = $3` : '';
-      if (type) params.push(type);
+      const safeHours = Math.min(Math.max(parseInt(hours, 10) || 24, 1), 24 * 30);
+      const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
+
+      // One parameter list for both the page and count queries. The old code
+      // referenced $3 while binding two parameters (and used different binding
+      // counts for the two queries), so every type-filtered read failed.
+      const params = [safeHours];
+      let typeFilter = '';
+      if (type) {
+        params.push(type);
+        typeFilter = `AND alert_type = $${params.length}`;
+      }
+      const limitParam = `$${params.length + 1}`;
 
       const { rows } = await this.db.query(`
         SELECT * FROM scanner_alerts
         WHERE  triggered_at >= NOW() - ($1 || ' hours')::interval
         ${typeFilter}
         ORDER  BY triggered_at DESC
-        LIMIT  $2
-      `, params);
+        LIMIT  ${limitParam}
+      `, [...params, safeLimit]);
 
       const { rows: [ct] } = await this.db.query(`
         SELECT COUNT(*) AS total FROM scanner_alerts
         WHERE triggered_at >= NOW() - ($1 || ' hours')::interval
         ${typeFilter}
-      `, type ? [hours, type] : [hours]);
+      `, params);
 
       return { ok: true, data: rows, total: parseInt(ct.total) };
     } catch (e) {
-      return { ok: false, error: e.message, data: [] };
+      console.error('[AlertsEngine] history query failed:', e.message);
+      return { ok: false, error: 'Alert history unavailable', data: [], total: 0 };
     }
   }
 

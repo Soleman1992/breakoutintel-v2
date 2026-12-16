@@ -5,24 +5,15 @@
  */
 
 const axios = require('axios');
+const nseSession = require('./nseSession');
+const BarStore = require('./barStore');
 
 const YAHOO_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
   'Accept': 'application/json',
 };
 
-const NSE_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
-  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.9',
-  'Referer': 'https://www.nseindia.com/',
-  'Sec-Fetch-Dest': 'document',
-  'Sec-Fetch-Mode': 'navigate',
-  'Sec-Fetch-Site': 'same-origin',
-  'sec-ch-ua': '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
-  'sec-ch-ua-mobile': '?0',
-  'sec-ch-ua-platform': '"Windows"',
-};
+// NSE headers/session now via shared nseSession module (UA rotation + exponential backoff)
 
 const INDEX_SYMBOLS = {
   NIFTY50:    '^NSEI',
@@ -37,15 +28,35 @@ const INDEX_SYMBOLS = {
   NIFTYAUTO:  '^CNXAUTO',
   NIFTYMETAL: '^CNXMETAL',
   NIFTYREALTY:'^CNXREALTY',
-  NIFTYBANK:  '^CNXPSUBANK', // ^CNXBANK was delisted — use PSU Bank index
+  NIFTYBANK:  '^NSEBANK',    // Bank Nifty. ^CNXPSUBANK is PSU Bank — wrong instrument
+};
+
+// Exact names of the instruments Yahoo actually returns. Do not label a
+// Midcap-50 proxy as "Midcap 150" or the Nifty-500 proxy as "Smallcap".
+const INDEX_LABELS = {
+  NIFTY50:     'NIFTY 50',
+  BANKNIFTY:   'BANK NIFTY',
+  MIDCAP150:   'NIFTY MIDCAP 50',
+  SMALLCAP:    'NIFTY 500',
+  SENSEX:      'SENSEX',
+  INDIAVIX:    'INDIA VIX',
+  NIFTYIT:     'NIFTY IT',
+  NIFTYPHARMA: 'NIFTY PHARMA',
+  NIFTYFMCG:   'NIFTY FMCG',
+  NIFTYAUTO:   'NIFTY AUTO',
+  NIFTYMETAL:  'NIFTY METAL',
+  NIFTYREALTY: 'NIFTY REALTY',
+  NIFTYBANK:   'BANK NIFTY',
 };
 
 class MarketDataService {
-  constructor(redisClient) {
+  constructor(redisClient, db = null) {
     this.redis = redisClient;
     this.cacheTTL = parseInt(process.env.YAHOO_FINANCE_CACHE_TTL || '15');
-    this.nseSession = null;
-    this._initNSESession();
+    // DB-first daily bars (symbol_bars). Null when no database is configured —
+    // all callers fall back to the live Yahoo path.
+    this.barStore = db ? new BarStore(db) : null;
+    // NSE session now managed by shared nseSession singleton (nseSession.js)
   }
 
   async _safeRedisGet(key) {
@@ -62,20 +73,7 @@ class MarketDataService {
     } catch (e) {}
   }
 
-  async _initNSESession() {
-    try {
-      const resp = await axios.get('https://www.nseindia.com/', {
-        headers: NSE_HEADERS, timeout: 10000,
-      });
-      const cookies = resp.headers['set-cookie'];
-      if (cookies) {
-        this.nseSession = cookies.map(c => c.split(';')[0]).join('; ');
-      }
-    } catch (e) {
-      console.warn('[NSE] Session init failed:', e.message);
-    }
-    setTimeout(() => this._initNSESession(), 30 * 60 * 1000);
-  }
+  // _initNSESession removed — session managed by nseSession.js singleton
 
   async fetchYahooQuote(symbol) {
     const cacheKey = `quote:${symbol}`;
@@ -126,7 +124,13 @@ class MarketDataService {
     const results = {};
     const promises = symbolKeys.map(async (key) => {
       const yahoo = INDEX_SYMBOLS[key] || key;
-      results[key] = await this.fetchYahooQuote(yahoo);
+      const quote = await this.fetchYahooQuote(yahoo);
+      results[key] = {
+        ...quote,
+        requestedKey: key,
+        indexSymbol:  yahoo,
+        indexLabel:   INDEX_LABELS[key] || key,
+      };
     });
     await Promise.allSettled(promises);
     return results;
@@ -147,46 +151,125 @@ class MarketDataService {
   }
 
   async getNSEMarketStatus() {
-    const cacheKey = 'nse:status';
+    const cacheKey = 'market:status:v2';
     const cached = await this._safeRedisGet(cacheKey);
     if (cached) return JSON.parse(cached);
+
+    // NSE's marketStatus endpoint blocks datacenter IPs. Use Yahoo's ^NSEI
+    // marketState first (same source as the indices), then fall back to a
+    // deterministic IST schedule so the UI never shows UNKNOWN for hours.
     try {
-      const resp = await axios.get('https://www.nseindia.com/api/marketStatus', {
-        headers: { ...NSE_HEADERS, Cookie: this.nseSession || '' },
-        timeout: 15000,
-      });
-      const result = { marketState: resp.data?.marketState || 'UNKNOWN', fetchedAt: Date.now() };
-      await this._safeRedisSet(cacheKey, 30, JSON.stringify(result));
-      return result;
-    } catch (e) {
-      return { marketState: 'UNKNOWN', fetchedAt: Date.now() };
-    }
+      const quotes = await this.fetchMultiple(['NIFTY50']);
+      const raw    = quotes?.NIFTY50?.marketState;
+      if (raw && raw !== 'UNKNOWN') {
+        const map = {
+          REGULAR:   'OPEN',
+          PRE:       'PRE_OPEN',
+          PREPRE:    'PRE_OPEN',
+          POST:      'CLOSED',
+          POSTPOST:  'CLOSED',
+          CLOSED:    'CLOSED',
+        };
+        const result = {
+          marketState: map[raw] || raw,
+          rawState:    raw,
+          source:      'Yahoo Finance',
+          fetchedAt:   Date.now(),
+        };
+        await this._safeRedisSet(cacheKey, 30, JSON.stringify(result));
+        return result;
+      }
+    } catch (e) { /* fall through to schedule */ }
+
+    const nowIST = new Date(Date.now() + 5.5 * 3600 * 1000);
+    const day    = nowIST.getUTCDay();
+    const mins   = nowIST.getUTCHours() * 60 + nowIST.getUTCMinutes();
+    const isOpen = day >= 1 && day <= 5 && mins >= (9 * 60 + 15) && mins < (15 * 60 + 30);
+    const result = {
+      marketState: isOpen ? 'OPEN' : 'CLOSED',
+      source:      'IST schedule (weekdays 09:15-15:30; holidays not applied)',
+      fetchedAt:   Date.now(),
+    };
+    await this._safeRedisSet(cacheKey, 30, JSON.stringify(result));
+    return result;
   }
 
+  // Market breadth — advances vs declines across the market.
+  //
+  // SOURCE: the scanner's own universe (~1000 NSE/BSE stocks priced via Yahoo
+  // Finance), NOT NSE's advance/decline API.
+  //
+  // WHY: NSE's `equity-stockIndices` endpoint blocks datacenter IPs. From Render
+  // it hangs for 10 seconds and returns a 403/timeout on every call — which took
+  // the top-bar A/D (blanked to "— / —"), Market Health (stuck at
+  // dataComplete:false), and Market Sentiment (Unavailable) down with it, because
+  // all three read this one method. NSE's block is on the IP, not the headers, so
+  // no user-agent/cookie trick defeats it; the fix is to stop depending on NSE.
+  //
+  // The scanner already computes this exact breadth from Yahoo and serves it fine
+  // at /market/internals. This method now reads the same source, so the whole app
+  // has one breadth figure and it is always available. It is a broad-universe
+  // proxy, not NSE's official NIFTY-500 tally — directionally the same, count
+  // slightly different — and it works every time, which the official number did
+  // not. NSE-exclusive figures (FII/DII, corporate announcements) are unaffected
+  // and stay on NSE elsewhere.
+  //
+  // `this.scanner` is injected in index.js after both services exist.
   async getAdvanceDecline() {
-    const cacheKey = 'nse:advdec';
-    const cached = await this._safeRedisGet(cacheKey);
-    if (cached) return JSON.parse(cached);
-    try {
-      const resp = await axios.get('https://www.nseindia.com/api/equity-stockIndices?index=BROAD%20MARKET%20INDICES', {
-        headers: { ...NSE_HEADERS, Cookie: this.nseSession || '' },
-        timeout: 15000,
-      });
-      const data = resp.data?.data || [];
-      if (!data.length) {
-        // NSE returned an empty payload — treat as unavailable, not as 0/0
-        return { ok: false, advances: null, declines: null, unchanged: null, fetchedAt: Date.now(), error: 'NSE returned empty dataset' };
-      }
-      let adv = 0, dec = 0, unch = 0;
-      data.forEach(s => { if (s.pChange > 0) adv++; else if (s.pChange < 0) dec++; else unch++; });
-      const result = { ok: true, advances: adv, declines: dec, unchanged: unch, fetchedAt: Date.now() };
-      await this._safeRedisSet(cacheKey, 30, JSON.stringify(result));
-      return result;
-    } catch (e) {
-      // Propagate ok:false — never silently return 0/0 which looks like real data
-      console.warn('[NSE] getAdvanceDecline failed:', e.message);
-      return { ok: false, advances: null, declines: null, unchanged: null, fetchedAt: Date.now(), error: e.message };
+    // On a cold process the scanner has not loaded its Redis cache yet. Kick
+    // its non-blocking entry point so breadth fills in without waiting for a
+    // separate page visit; runScan returns immediately with stale/empty data.
+    if (this.scanner && !this.scanner.lastMeta?.breadth) {
+      try { await this.scanner.runScan(); } catch (_) { /* non-fatal */ }
     }
+
+    const meta = this.scanner?.lastMeta || {};
+    const b    = meta.breadth;
+
+    // Preferred: true breadth across every priced stock from the full scan.
+    // This is what the scanner now records before applying its signal filters.
+    if (b && b.total) {
+      return {
+        ok:          true,
+        advances:    b.advances,
+        declines:    b.declines,
+        unchanged:   b.unchanged,
+        total:       b.total,
+        coveragePct: b.coveragePct,
+        stocksScanned: meta.totalScanned,
+        source:      'Yahoo Finance · full scanner universe',
+        fetchedAt:   meta.lastScanAt ? Date.parse(meta.lastScanAt) : Date.now(),
+      };
+    }
+
+    // Legacy fallback for an old cached meta payload: breadth over signal
+    // matches only. Clearly flagged as partial so the UI can label it.
+    const results = this.scanner?.lastResults || [];
+    if (!results.length) {
+      return {
+        ok: false, advances: null, declines: null, unchanged: null,
+        fetchedAt: Date.now(),
+        error: 'Market breadth warming up — scanner has not completed its first pass',
+      };
+    }
+
+    let adv = 0, dec = 0, unch = 0;
+    for (const r of results) {
+      if      (r.chg >  0.05) adv++;
+      else if (r.chg < -0.05) dec++;
+      else                    unch++;
+    }
+
+    return {
+      ok:        true,
+      advances:  adv,
+      declines:  dec,
+      unchanged: unch,
+      total:     results.length,
+      partial:   true,
+      source:    'Yahoo Finance · signal matches only (partial)',
+      fetchedAt: meta.lastScanAt ? Date.parse(meta.lastScanAt) : Date.now(),
+    };
   }
 
   // ── MARKET HEALTH SCORE ───────────────────────────────────────────────────
@@ -327,7 +410,7 @@ class MarketDataService {
     if (cached) return JSON.parse(cached);
     try {
       const resp = await axios.get('https://www.nseindia.com/api/live-analysis-52Week?index=52weekhigh', {
-        headers: { ...NSE_HEADERS, Cookie: this.nseSession || '' },
+        headers: nseSession.headers(),
         timeout: 15000,
       });
       const data = resp.data?.data || [];
@@ -436,7 +519,21 @@ class MarketDataService {
   }
 
   async fetchDailyOHLCV(ticker) {
-    return this._fetchYahooOHLCV(this._toNSESymbol(ticker), '1d', '1y');
+    const symbol = this._toNSESymbol(ticker);
+
+    // DB-first: serve symbol_bars when it has enough history and is fresh
+    // (within BAR_STORE_MAX_AGE_DAYS). Otherwise fall through to Yahoo — stale
+    // data is worse than a fetch, and a Yahoo miss still returns [] honestly.
+    if (this.barStore && this.barStore.isEnabled() && !symbol.startsWith('^')) {
+      const bare = symbol.replace(/\.NS$/i, '');
+      const bars = await this.barStore.getDaily(bare, 260);
+      if (bars && bars.length >= 200) {
+        const latest = bars[bars.length - 1].t;
+        if (Date.now() - latest <= this.barStore.maxAgeMs()) return bars;
+      }
+    }
+
+    return this._fetchYahooOHLCV(symbol, '1d', '1y');
   }
 
   async fetchWeeklyOHLCV(ticker) {

@@ -9,7 +9,9 @@
  *   3. Decorrelation      — shrink lux+emavol combined weight when scores converge
  *   4. Consensus score    — weighted blend of effective scores (0-100)
  *   5. Six metrics        — agreement%, confidence, inst.prob, trend-cont, breakout, FB-risk
- *   6. Tier assignment    — S/A/B/C/REJECT with hard gates (score + agreement + FB-risk)
+ *   6. Tier assignment    — absolute quality floors + run-relative score
+ *                            percentiles (calibrated per scan by the
+ *                            orchestrator via calibrateRun())
  *   7. Quality dims       — pre-computed sort columns for the UI ranking table
  *   8. Explainability     — human-auditable rationale from flags + subscores
  *
@@ -36,13 +38,28 @@ const BASE_WEIGHTS = {
 const DECORR_PAIRS      = [['lux', 'emavol', 0.14]];
 const DECORR_THRESHOLD  = 15;  // score diff below this = apply shrinkage
 
-// ── Tier gates — ALL conditions must pass ─────────────────────────────────────
+// ── Tier gates — fallback for runs too small to calibrate ────────────────────
+// These absolute gates are only used when < MIN_CALIBRATION_SAMPLE stocks were
+// evaluated. Normal runs are tiered by run-relative percentiles (below) so the
+// published ranking reflects today's actual distribution instead of an
+// unreachable fixed scale. Absolute quality floors still apply in both modes.
 const TIER_GATES = {
   S: { minScore: 95, minAgreement: 4, maxFBRisk: 20, minConfidence: 0.75 },
   A: { minScore: 90, minAgreement: 4, maxFBRisk: 30, minConfidence: 0.65 },
   B: { minScore: 80, minAgreement: 3, maxFBRisk: 45, minConfidence: 0.00 },
   C: { minScore: 70, minAgreement: 3, maxFBRisk: 100, minConfidence: 0.00 },
 };
+
+// ── Run-relative tier calibration ────────────────────────────────────────────
+// Percentile of the evaluated population required for each score cutoff.
+// Cascades from S downward; quality floors are identical to the absolute gates.
+const RELATIVE_TIER_FLOORS = {
+  S: { percentile: 95, minAgreement: 4, maxFBRisk: 20, minConfidence: 0.75 },
+  A: { percentile: 85, minAgreement: 4, maxFBRisk: 30, minConfidence: 0.65 },
+  B: { percentile: 70, minAgreement: 3, maxFBRisk: 45, minConfidence: 0.00 },
+  C: { percentile: 50, minAgreement: 3, maxFBRisk: 100, minConfidence: 0.00 },
+};
+const MIN_CALIBRATION_SAMPLE = 15;
 
 // ── Helper ────────────────────────────────────────────────────────────────────
 
@@ -108,7 +125,9 @@ class ConsensusEngine {
 
     return {
       ok:            true,
-      rejected:      false,
+      // Tier REJECT IS a rejection. runScan() re-tiers every evaluated record
+      // with calibrateRun() before persistence, which also honours this flag.
+      rejected:      tier === 'REJECT',
       ticker,
       consensusScore,
       tier,
@@ -183,10 +202,21 @@ class ConsensusEngine {
 
     for (const e of weighted) {
       const w = weights[e.engine] ?? 0.20;
-      // Engines opposing the dominant direction contribute a penalty (flipped score)
+
+      // Engine scores are bullish-conviction scores (high = strong long setup,
+      // low = strong short setup). Convert each engine's score into conviction
+      // for its OWN direction before checking agreement. Previously only engines
+      // opposing the dominant direction were flipped, which crushed every
+      // aligned short setup: 5/5 bearish engines with scores 6-46 produced a
+      // consensus of ~19 instead of ~75, so all-short scans could never tier.
+      const ownConviction = e.direction === 'short'
+        ? 100 - e.effectiveScore
+        : e.effectiveScore;
+
+      // Engines opposing the dominant direction contribute a penalty.
       const contribution = (e.direction === dominant || e.direction === 'neutral')
-        ? e.effectiveScore
-        : 100 - e.effectiveScore;
+        ? ownConviction
+        : 100 - ownConviction;
       score  += contribution * w;
       totalW += w;
     }
@@ -414,6 +444,108 @@ class ConsensusEngine {
       : ' All engines aligned.';
     return `${t}Tier ${tier}. ${aligned.length}/5 engines agree (${eng}).${opp} ` +
            `Breakout prob: ${metrics.breakoutProb}. False-breakout risk: ${metrics.falseBORisk}.`;
+  }
+
+  // ── Run-relative tier calibration ────────────────────────────────────────────
+
+  /**
+   * Re-tier an entire scan deterministically.
+   *
+   * The five engines cluster their scores in a narrow band, so absolute gates
+   * (70-95) were unreachable: production published 73/73 rows as tier REJECT.
+   * This pass computes score percentiles from the run's own evaluated
+   * population and applies them with the same absolute quality floors
+   * (agreement, false-breakout risk, confidence), yielding strict tiers that
+   * are relative to the day's distribution instead of a dead fixed scale.
+   *
+   * Pure and deterministic: same records in → same tiers out. Small samples
+   * fall back to the absolute gates (honest emptiness beats inflated tiers).
+   *
+   * @param {Array} records — consensus records from run()
+   * @returns {{results: Array, meta: Object|null}} re-tiered copies + metadata
+   */
+  calibrateRun(records) {
+    if (!Array.isArray(records)) return { results: records, meta: null };
+
+    const evaluated = records.filter(r => r && r.ok && r.consensusScore != null);
+    const sample    = evaluated.length;
+
+    if (sample < MIN_CALIBRATION_SAMPLE) {
+      // Keep absolute-gate tiers; still normalise the rejected flag.
+      return {
+        results: records.map(r => this._retier(r, r?.tier ?? 'REJECT')),
+        meta: {
+          method: 'absolute_gates',
+          sample,
+          cutoffs: null,
+          reason: `evaluated sample < ${MIN_CALIBRATION_SAMPLE}`,
+        },
+      };
+    }
+
+    const scores = evaluated.map(r => r.consensusScore).sort((a, b) => a - b);
+    const percentile = (p) => {
+      const idx = ((scores.length - 1) * p) / 100;
+      const lo  = Math.floor(idx);
+      const hi  = Math.ceil(idx);
+      return Math.round(scores[lo] + (scores[hi] - scores[lo]) * (idx - lo));
+    };
+
+    // p95 ≥ p85 ≥ p70 ≥ p50 by construction (sorted ascending).
+    const cutoffs = {
+      S: percentile(RELATIVE_TIER_FLOORS.S.percentile),
+      A: percentile(RELATIVE_TIER_FLOORS.A.percentile),
+      B: percentile(RELATIVE_TIER_FLOORS.B.percentile),
+      C: percentile(RELATIVE_TIER_FLOORS.C.percentile),
+    };
+
+    const results = records.map(r => {
+      if (!r || !r.ok || r.consensusScore == null) {
+        return this._retier(r, r?.tier ?? 'REJECT');
+      }
+      let tier = 'REJECT';
+      for (const [name, floor] of Object.entries(RELATIVE_TIER_FLOORS)) {
+        if (r.consensusScore   >= cutoffs[name]      &&
+            r.agreementCount   >= floor.minAgreement &&
+            r.falseBORisk      <= floor.maxFBRisk    &&
+            (r.confidenceScore / 100) >= floor.minConfidence) {
+          tier = name;
+          break;
+        }
+      }
+      return this._retier(r, tier);
+    });
+
+    return {
+      results,
+      meta: {
+        method: 'percentile',
+        sample,
+        cutoffs,
+        floors: RELATIVE_TIER_FLOORS,
+      },
+    };
+  }
+
+  /** Copy a record with a new tier, consistent rejected flag and summary. */
+  _retier(record, tier) {
+    if (!record) return record;
+    const nextTier = tier || 'REJECT';
+    if (record.tier === nextTier && record.rejected === (nextTier === 'REJECT')) {
+      return record;
+    }
+    const patched = {
+      ...record,
+      tier:     nextTier,
+      rejected: nextTier === 'REJECT',
+    };
+    if (patched.explain && typeof patched.explain.summary === 'string') {
+      patched.explain = {
+        ...patched.explain,
+        summary: patched.explain.summary.replace(/Tier [A-Z]+/, `Tier ${nextTier}`),
+      };
+    }
+    return patched;
   }
 
   // ── Reject helper ─────────────────────────────────────────────────────────────
