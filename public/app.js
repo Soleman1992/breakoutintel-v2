@@ -1566,10 +1566,10 @@ function switchView(view) {
   if (mainEl) mainEl.style.padding = (view === 'rankings') ? '0' : '7px';
 
   // #main is flex:1 and stays visible-but-empty when a sibling view is active, so
-  // it splits the row with that view. Other views hide it by being wide enough to
-  // squeeze it out; Holdings is not, so hide it explicitly. Every other view gets
-  // '' — the default — so nothing existing changes.
-  if (mainEl) mainEl.style.display = (view === 'holdings') ? 'none' : '';
+  // it splits the row with that view. Views that fill the pane must hide it
+  // explicitly and own their own vertical scrolling.
+  var fullPaneView = view === 'holdings' || view === 'scanner-directory';
+  if (mainEl) mainEl.style.display = fullPaneView ? 'none' : '';
   var rkView = document.getElementById('view-rankings');
   if (rkView && view === 'rankings') {
     var sb = document.querySelector('.sidebar');
