@@ -1305,10 +1305,13 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
       console.log('[Fundamentals] Auto-sync starting for', allSymbols.length, 'NSE symbols');
       
       const BATCH_SIZE = 25; // Screener.in recommended batch limit
-      const BATCH_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes between batches
+      const BATCH_PAUSE_MS = 60 * 1000; // short pause between batches
       const FULL_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours between full cycles
       
+      const RATE_LIMIT_BACKOFF_MS = 2 * 60 * 1000;  // first cooldown after a 429
+      const RATE_LIMIT_BACKOFF_MAX_MS = 30 * 60 * 1000;
       let batchNo = 0;
+      let rateLimitStreak = 0;
       const syncNextBatch = async () => {
         batchNo++;
         try {
@@ -1321,20 +1324,34 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
             rateLimited: r.rateLimited, durationMs: r.durationMs,
           }));
           if (r.rateLimited) {
-            console.warn('[Fundamentals] Screener rate-limited the batch; will retry on next tick');
+            rateLimitStreak++;
+            console.warn('[Fundamentals] Screener rate-limited the batch (streak ' + rateLimitStreak + '); backing off before next attempt');
+          } else if (r.attempted > 0) {
+            rateLimitStreak = 0;
           }
+          return r;
         } catch (e) {
           console.warn('[Fundamentals] Batch sync error:', e.message);
+          return null;
         }
       };
       
-      // Process first batch immediately on startup
-      await syncNextBatch();
-      
-      // Schedule subsequent batches at regular intervals
-      setInterval(() => {
-        syncNextBatch();
-      }, BATCH_INTERVAL_MS);
+      // Chain batches continuously: as soon as one finishes, pause briefly then
+      // take the next slice of missing/stale symbols. Once everything is fresh
+      // syncSymbols skips everything cheaply and the loop just idles until the
+      // 168h TTL makes symbols stale again.
+      // On a Screener 429, back off exponentially (2, 4, 8, 16, 30 min cap) so
+      // repeated failed probes don't extend the upstream penalty.
+      while (true) {
+        const r = await syncNextBatch();
+        let pauseMs = BATCH_PAUSE_MS;
+        if (r && r.rateLimited) {
+          const exp = Math.min(Math.max(rateLimitStreak - 1, 0), 4);
+          pauseMs = Math.min(RATE_LIMIT_BACKOFF_MS * Math.pow(2, exp), RATE_LIMIT_BACKOFF_MAX_MS);
+          console.warn('[Fundamentals] Rate-limit backoff: waiting ' + Math.round(pauseMs / 1000) + 's');
+        }
+        await new Promise(res => setTimeout(res, pauseMs));
+      }
       
       // Refresh the symbol list periodically so newly listed NSE equities are covered
       setInterval(async () => {
