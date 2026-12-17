@@ -1307,26 +1307,21 @@ if (fundamentals && universeService && typeof universeService.getUniverse === 'f
       const BATCH_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes between batches
       const FULL_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours between full cycles
       
-      let batchIndex = 0;
-      const totalBatches = Math.ceil(allSymbols.length / BATCH_SIZE);
-      
+      let batchNo = 0;
       const syncNextBatch = async () => {
-        const startIdx = batchIndex * BATCH_SIZE;
-        const endIdx = startIdx + BATCH_SIZE;
-        const batch = allSymbols.slice(startIdx, endIdx);
-        
-        if (!batch.length) {
-          // All batches processed, reset and start over cycle
-          batchIndex = 0;
-          console.log('[Fundamentals] All', allSymbols.length, 'symbols batches processed - restarting cycle');
-          return;
-        }
-        
-        batchIndex++;
-        
+        batchNo++;
         try {
-          await fundamentals.syncSymbols(batch, { limit: BATCH_SIZE });
-          console.log('[Fundamentals] Synced batch', batchIndex, 'of', totalBatches, '-', batch.length, 'symbols stored');
+          // Pass the full list; syncSymbols skips fresh symbols and takes the
+          // next `limit` missing/stale ones, so each tick advances coverage.
+          const r = await fundamentals.syncSymbols(allSymbols, { limit: BATCH_SIZE });
+          console.log('[Fundamentals] Sync batch', batchNo, JSON.stringify({
+            attempted: r.attempted, stored: r.stored, failed: r.failed,
+            skippedFresh: r.skippedFresh, deferred: r.deferred,
+            rateLimited: r.rateLimited, durationMs: r.durationMs,
+          }));
+          if (r.rateLimited) {
+            console.warn('[Fundamentals] Screener rate-limited the batch; will retry on next tick');
+          }
         } catch (e) {
           console.warn('[Fundamentals] Batch sync error:', e.message);
         }
@@ -1336,14 +1331,23 @@ if (fundamentals && universeService && typeof universeService.getUniverse === 'f
       await syncNextBatch();
       
       // Schedule subsequent batches at regular intervals
-      const batchInterval = setInterval(() => {
+      setInterval(() => {
         syncNextBatch();
       }, BATCH_INTERVAL_MS);
       
-      // Also do a full cycle reset periodically
-      setInterval(() => {
-        batchIndex = 0;
-        console.log('[Fundamentals] Full refresh cycle start - index reset to 0');
+      // Refresh the symbol list periodically so newly listed NSE equities are covered
+      setInterval(async () => {
+        try {
+          const u = await universeService.getUniverse();
+          const fresh = u.entries.map(e => String(e.sym || '').replace(/\.NS$/i, '').toUpperCase()).filter(Boolean);
+          if (fresh.length) {
+            allSymbols.length = 0;
+            allSymbols.push(...fresh);
+            console.log('[Fundamentals] Symbol list refreshed:', allSymbols.length);
+          }
+        } catch (e) {
+          console.warn('[Fundamentals] Symbol list refresh failed:', e.message);
+        }
       }, FULL_REFRESH_INTERVAL_MS);
       
     } catch (e) {
@@ -1701,9 +1705,20 @@ if (fundamentals && universeService && typeof universeService.getUniverse === 'f
       const limitRaw = parseInt(req.query.limit || '8', 10);
       const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 8, 1), 25);
       const force = req.query.force === '1' || req.query.force === 'true';
-      const { UNIVERSE } = require('./services/universe');
-      const symbols = UNIVERSE.map(u => u.sym);
-      res.status(202).json({ ok: true, message: 'Fundamentals sync accepted', limit, force });
+      let symbols = null;
+      if (universeService && typeof universeService.getUniverse === 'function') {
+        try {
+          const u = await universeService.getUniverse();
+          symbols = u.entries.map(e => String(e.sym || '').replace(/\.NS$/i, '').toUpperCase()).filter(Boolean);
+        } catch (e) {
+          console.warn('[Cron] Universe load failed, falling back to static:', e.message);
+        }
+      }
+      if (!symbols || !symbols.length) {
+        const { UNIVERSE } = require('./services/universe');
+        symbols = UNIVERSE.map(u => u.sym);
+      }
+      res.status(202).json({ ok: true, message: 'Fundamentals sync accepted', limit, force, universe: symbols.length });
       fundamentals.syncSymbols(symbols, { limit, force })
         .then(r => console.log('[Cron] Fundamentals sync:', JSON.stringify({
           attempted: r.attempted, stored: r.stored, failed: r.failed,
