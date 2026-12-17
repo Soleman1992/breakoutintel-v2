@@ -1291,7 +1291,7 @@ async function start() {
 // Runs every 30 minutes, processing one batch per run
 // Until all ~2654 symbols are caught up, then cycles repeatedly
 // Logs progress to console for monitoring
-if (fundamentals && universeService && typeof universeService.getUniverse === 'function') {
+if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && universeService && typeof universeService.getUniverse === 'function') {
   (async () => {
     try {
       const universe = await universeService.getUniverse();
@@ -1696,6 +1696,9 @@ if (fundamentals && universeService && typeof universeService.getUniverse === 'f
       }
       if (!fundamentals) {
         return res.status(503).json({ ok: false, error: 'Fundamentals service not configured' });
+      }
+      if (process.env.FUNDAMENTALS_SYNC_DISABLED === 'true') {
+        return res.status(503).json({ ok: false, error: 'Fundamentals sync paused (FUNDAMENTALS_SYNC_DISABLED=true)' });
       }
       if (!db) {
         return res.status(503).json({ ok: false, error: 'DATABASE_URL required to persist fundamentals' });
