@@ -1,0 +1,42 @@
+name: Fundamentals Fill
+
+on:
+  schedule:
+    # Every 5 min: 4 fresh runners (each own egress IP) claim 8 missing
+    # symbols each and fetch Screener.in + Yahoo directly, then ingest the
+    # parsed snapshots into the app. Render's own IP stays under its quota.
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      count:
+        description: 'Symbols per runner (1-25)'
+        type: string
+        default: '8'
+        required: false
+
+concurrency:
+  group: fundamentals-fill
+  cancel-in-progress: false
+
+jobs:
+  fill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install backend dependencies
+        run: npm ci --prefix backend --omit=dev
+      - name: Fetch and ingest fundamentals
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_URL: https://breakoutintel-v2.onrender.com
+          COUNT: ${{ inputs.count || '8' }}
+          FUNDAMENTALS_THROTTLE_MS: '3500'
+        run: node backend/scripts/fundamentalsFill.js

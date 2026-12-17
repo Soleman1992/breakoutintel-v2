@@ -34,6 +34,7 @@ let alertsEngine  = null;
 let barSync = null;            // EOD OHLCV refresh (symbol_bars)
 let fundamentals = null;       // Screener/Yahoo fundamentals cache service
 let scannerDirectory = null;   // 28-scanner research directory
+const runnerClaims = new Map(); // symbol -> expiry ms; claimed by external fetchers (GH runners)
 let holdingsAuthed = false;   // Holdings module auth gate (PR-0)
 let brokerHoldings = null;    // Holdings Intelligence service (PR-1a)
 let holdingsAnalytics = null; // Holdings allocation / risk / health (PR-1b)
@@ -1315,9 +1316,15 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
       const syncNextBatch = async () => {
         batchNo++;
         try {
-          // Pass the full list; syncSymbols skips fresh symbols and takes the
-          // next `limit` missing/stale ones, so each tick advances coverage.
-          const r = await fundamentals.syncSymbols(allSymbols, { limit: BATCH_SIZE });
+          // Pass the full list minus symbols recently handed out to external
+          // fetchers (GH runners claim 15 min); syncSymbols skips fresh symbols
+          // and takes the next `limit` missing/stale ones.
+          const nowMs = Date.now();
+          const pending = allSymbols.filter(s => {
+            const exp = runnerClaims.get(s);
+            return !(exp && exp > nowMs);
+          });
+          const r = await fundamentals.syncSymbols(pending, { limit: BATCH_SIZE });
           console.log('[Fundamentals] Sync batch', batchNo, JSON.stringify({
             attempted: r.attempted, stored: r.stored, failed: r.failed,
             skippedFresh: r.skippedFresh, deferred: r.deferred,
@@ -1772,6 +1779,89 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
       return res.status(503).json({ ok: false, error: 'Fundamentals service not configured' });
     }
     res.json({ ok: true, sync: fundamentals.syncStatus() });
+  });
+
+  // GET /cron/fundamentals/next — auth; hand out the next N missing/stale
+  // symbols and claim them briefly so parallel external fetchers (GitHub
+  // Actions runners on different IPs) and the in-app loop never duplicate work.
+  app.get('/cron/fundamentals/next', async (req, res) => {
+    try {
+      const auth = verifyCronRequest(req);
+      if (!auth.configured) {
+        return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+      }
+      if (!auth.ok) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+      if (!fundamentals || !db) {
+        return res.status(503).json({ ok: false, error: 'Fundamentals cache not configured' });
+      }
+      const limitRaw = parseInt(req.query.limit || '8', 10);
+      const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 8, 1), 50);
+      let symbols = null;
+      if (universeService && typeof universeService.getUniverse === 'function') {
+        try {
+          const u = await universeService.getUniverse();
+          symbols = u.entries.map(e => String(e.sym || '').replace(/\.NS$/i, '').toUpperCase()).filter(Boolean);
+        } catch (e) {
+          console.warn('[Cron] Universe load failed for next-symbols:', e.message);
+        }
+      }
+      if (!symbols || !symbols.length) {
+        const { UNIVERSE } = require('./services/universe');
+        symbols = UNIVERSE.map(u => u.sym);
+      }
+      const fresh = await fundamentals._freshSymbolSet(symbols);
+      // Claim filtering + claiming must stay on one synchronous tick (no await
+      // between) so simultaneous runner calls receive disjoint symbol sets.
+      const nowMs = Date.now();
+      for (const [s, exp] of runnerClaims) { if (exp <= nowMs) runnerClaims.delete(s); }
+      const missing = symbols.filter(s => !fresh.has(s));
+      const available = missing.filter(s => !runnerClaims.has(s));
+      const picked = available.slice(0, limit);
+      for (const s of picked) runnerClaims.set(s, nowMs + 15 * 60 * 1000);
+      res.json({
+        ok: true,
+        total: symbols.length,
+        fresh: fresh.size,
+        missing: missing.length,
+        claimed: missing.length - available.length,
+        symbols: picked,
+      });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // POST /cron/fundamentals/ingest — auth; persist a snapshot fetched by an
+  // external worker (GitHub Actions runner / local script) on another IP.
+  app.post('/cron/fundamentals/ingest', async (req, res) => {
+    try {
+      const auth = verifyCronRequest(req);
+      if (!auth.configured) {
+        return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+      }
+      if (!auth.ok) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+      }
+      if (!fundamentals || !db) {
+        return res.status(503).json({ ok: false, error: 'Fundamentals cache not configured' });
+      }
+      const body = req.body || {};
+      const symbol = String(body.symbol || '').replace(/\.NS$/i, '').trim().toUpperCase();
+      const snapshot = body.snapshot;
+      if (!symbol || !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+        return res.status(400).json({ ok: false, error: 'symbol and snapshot object required' });
+      }
+      const hasData = snapshot.name || snapshot.metrics || snapshot.profitLoss || snapshot.ratios || snapshot.balanceSheet;
+      if (!hasData) {
+        return res.status(400).json({ ok: false, error: 'snapshot has no recognizable fundamentals fields' });
+      }
+      const saved = await fundamentals.saveSnapshot(symbol, snapshot);
+      res.json({ ok: true, symbol, saved });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
   });
 
    // POST /cron/universe — authenticated NSE equity list refresh
