@@ -1718,7 +1718,14 @@ if (fundamentals && universeService && typeof universeService.getUniverse === 'f
         const { UNIVERSE } = require('./services/universe');
         symbols = UNIVERSE.map(u => u.sym);
       }
-      res.status(202).json({ ok: true, message: 'Fundamentals sync accepted', limit, force, universe: symbols.length });
+      const prev = fundamentals.lastSync;
+      const lastSync = prev ? {
+        attempted: prev.attempted, stored: prev.stored, failed: prev.failed,
+        rateLimited: prev.rateLimited, retryAfterMs: prev.retryAfterMs,
+        failures: (prev.failures || []).slice(0, 3),
+        durationMs: prev.durationMs, finishedAt: prev.finishedAt,
+      } : null;
+      res.status(202).json({ ok: true, message: 'Fundamentals sync accepted', limit, force, universe: symbols.length, lastSync });
       fundamentals.syncSymbols(symbols, { limit, force })
         .then(r => console.log('[Cron] Fundamentals sync:', JSON.stringify({
           attempted: r.attempted, stored: r.stored, failed: r.failed,
