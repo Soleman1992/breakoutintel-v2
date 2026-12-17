@@ -21,6 +21,7 @@ let db = null;
 let market = null;
 let scanner = null;
 let nseData = null;
+let universeService = null;
 let wss = null;
 let portfolio = null;
 let transactions = null;
@@ -1220,7 +1221,7 @@ async function start() {
     
     // Initialize universe service
     const UniverseService = require('./services/universeService');
-    const universeService = new UniverseService(db, { nseData });
+    universeService = new UniverseService(db, { nseData });
     // Start background refresh but don't await (non-blocking)
     universeService.init().catch(e => console.warn('[UniverseService] Initial load failed:', e.message));
     universeService.startScheduler();
