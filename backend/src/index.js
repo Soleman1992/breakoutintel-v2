@@ -1284,6 +1284,73 @@ async function start() {
       });
       app.use('/scanner-directory', require('./routes/scannerDirectory')(scannerDirectory));
       console.log('[ScannerDirectory] 28 scanners + fundamentals cache ready ✓');
+//
+// Automatic Fundamentals Sync Scheduler
+// Processes NSE universe symbols in batches to respect Screener.in rate limits
+// Runs every 30 minutes, processing one batch per run
+// Until all ~2654 symbols are caught up, then cycles repeatedly
+// Logs progress to console for monitoring
+if (fundamentals && universeService && typeof universeService.getUniverse === 'function') {
+  (async () => {
+    try {
+      const universe = await universeService.getUniverse();
+      const allSymbols = universe.entries.map(e => String(e.sym || '').replace(/\.NS$/i, '').toUpperCase()).filter(Boolean);
+      
+      if (!allSymbols || !allSymbols.length) {
+        console.log('[Fundamentals] No NSE symbols configured - skipping auto-sync');
+        return;
+      }
+      
+      console.log('[Fundamentals] Auto-sync starting for', allSymbols.length, 'NSE symbols');
+      
+      const BATCH_SIZE = 25; // Screener.in recommended batch limit
+      const BATCH_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes between batches
+      const FULL_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours between full cycles
+      
+      let batchIndex = 0;
+      const totalBatches = Math.ceil(allSymbols.length / BATCH_SIZE);
+      
+      const syncNextBatch = async () => {
+        const startIdx = batchIndex * BATCH_SIZE;
+        const endIdx = startIdx + BATCH_SIZE;
+        const batch = allSymbols.slice(startIdx, endIdx);
+        
+        if (!batch.length) {
+          // All batches processed, reset and start over cycle
+          batchIndex = 0;
+          console.log('[Fundamentals] All', allSymbols.length, 'symbols batches processed - restarting cycle');
+          return;
+        }
+        
+        batchIndex++;
+        
+        try {
+          await fundamentals.syncSymbols(batch, { limit: BATCH_SIZE });
+          console.log('[Fundamentals] Synced batch', batchIndex, 'of', totalBatches, '-', batch.length, 'symbols stored');
+        } catch (e) {
+          console.warn('[Fundamentals] Batch sync error:', e.message);
+        }
+      };
+      
+      // Process first batch immediately on startup
+      await syncNextBatch();
+      
+      // Schedule subsequent batches at regular intervals
+      const batchInterval = setInterval(() => {
+        syncNextBatch();
+      }, BATCH_INTERVAL_MS);
+      
+      // Also do a full cycle reset periodically
+      setInterval(() => {
+        batchIndex = 0;
+        console.log('[Fundamentals] Full refresh cycle start - index reset to 0');
+      }, FULL_REFRESH_INTERVAL_MS);
+      
+    } catch (e) {
+      console.warn('[Fundamentals] Auto-scheduler initialization error:', e.message);
+    }
+  })();
+}
       if (!db) {
         console.warn('[ScannerDirectory] DATABASE_URL missing — cached fundamentals unavailable until configured');
       }

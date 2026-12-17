@@ -3,8 +3,10 @@ name: Cron
 on:
   schedule:
     # Render free instances sleep without traffic; these keep the EOD jobs alive.
+    - cron: '*/5 * * * *'    # every 5 minutes - fundamentals cache fill + keep-alive
     - cron: '0 11 * * 1-5'   # 16:30 IST - full ranking scan
     - cron: '15 11 * * 1-5'  # 16:45 IST - OHLCV refresh
+    - cron: '30 11 * * 1'    # 17:00 IST Monday - weekly universe refresh
   workflow_dispatch:
     inputs:
       job:
@@ -34,37 +36,37 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Trigger cron endpoint
-         env:
-           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-           SCHEDULE: ${{ github.event.schedule }}
-           JOB_INPUT: ${{ inputs.job }}
-           LIMIT_INPUT: ${{ inputs.limit }}
-           FORCE_INPUT: ${{ inputs.force }}
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          SCHEDULE: ${{ github.event.schedule }}
+          EVENT_NAME: ${{ github.event_name }}
+          JOB_INPUT: ${{ inputs.job }}
+          LIMIT_INPUT: ${{ inputs.limit }}
+          FORCE_INPUT: ${{ inputs.force }}
         run: |
           set -euo pipefail
           job="${JOB_INPUT:-}"
           if [ -z "$job" ]; then
-           case "$SCHEDULE" in
-             "0 11 * * 1-5") job=rankings ;;
-             "15 11 * * 1-5") job=bars ;;
-             "30 11 * * 1") job=universe ;;  # 17:00 IST Monday - weekly universe refresh
-             *) echo "Unexpected schedule: $SCHEDULE"; exit 1 ;;
-           esac
+            case "$SCHEDULE" in
+              "*/5 * * * *") job=fundamentals ;;
+              "0 11 * * 1-5") job=rankings ;;
+              "15 11 * * 1-5") job=bars ;;
+              "30 11 * * 1") job=universe ;;
+              *) echo "Unexpected schedule: $SCHEDULE"; exit 1 ;;
+            esac
           fi
           url="https://breakoutintel-v2.onrender.com/cron/$job"
-           if [ "$job" = "fundamentals" ] || [ "$job" = "universe" ]; then
-             if [ "$job" = "fundamentals" ]; then
-               limit="${LIMIT_INPUT:-8}"
-               case "$limit" in
-                 ''|*[!0-9]*) echo "Fundamentals limit must be an integer from 1 to 25"; exit 1 ;;
-               esac
-               url="$url?limit=$limit"
-             fi
-             if [ "$job" = "universe" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-               force="${FORCE_INPUT:-0}"
-               url="$url?force=$force"
-             fi
-           fi
+          if [ "$job" = "fundamentals" ]; then
+            limit="${LIMIT_INPUT:-25}"
+            case "$limit" in
+              ''|*[!0-9]*) echo "Fundamentals limit must be an integer from 1 to 25"; exit 1 ;;
+            esac
+            url="$url?limit=$limit"
+          fi
+          if [ "$job" = "universe" ] && [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            force="${FORCE_INPUT:-0}"
+            url="$url?force=$force"
+          fi
           echo "Triggering /cron/$job"
           curl --fail-with-body --silent --show-error \
             --retry 3 --retry-all-errors --retry-delay 15 --max-time 600 \
