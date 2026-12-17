@@ -1759,6 +1759,21 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
     }
    });
 
+  // GET /cron/fundamentals/status — read-only sync diagnostics (no side effects)
+  app.get('/cron/fundamentals/status', (req, res) => {
+    const auth = verifyCronRequest(req);
+    if (!auth.configured) {
+      return res.status(503).json({ ok: false, error: 'CRON_SECRET is not configured on the server' });
+    }
+    if (!auth.ok) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+    if (!fundamentals) {
+      return res.status(503).json({ ok: false, error: 'Fundamentals service not configured' });
+    }
+    res.json({ ok: true, sync: fundamentals.syncStatus() });
+  });
+
    // POST /cron/universe — authenticated NSE equity list refresh
    // Fetches latest NSE equity list and updates the database
    app.post('/cron/universe', async (req, res) => {
