@@ -196,7 +196,7 @@ describe('FundamentalsService Yahoo enrichment', () => {
     assert.equal(requests[0].url, 'https://fc.yahoo.com');
     assert.equal(requests[1].url, 'https://query1.finance.yahoo.com/v1/test/getcrumb');
     assert.equal(requests[1].opts.headers.Cookie, 'A=1; B=2');
-    assert.equal(requests[2].url, 'https://query1.finance.yahoo.com/v10/finance/quoteSummary/TCS.NS?modules=financialData%2CdefaultKeyStatistics&crumb=crumb-1');
+    assert.equal(requests[2].url, 'https://query1.finance.yahoo.com/v10/finance/quoteSummary/TCS.NS?modules=financialData%2CdefaultKeyStatistics%2CassetProfile&crumb=crumb-1');
     assert.equal(requests[2].opts.headers.Cookie, 'A=1; B=2');
 
     const second = await svc.fetchYahooEnrichment('TCS');
@@ -404,7 +404,7 @@ describe('FundamentalsService PostgreSQL cache', () => {
       latestFetchedAt: '2026-12-15T00:00:00.000Z',
       ttlHours: 168,
     });
-    assert.equal(db.calls[0].params[0], new Date(NOW - 168 * 3600000).toISOString());
+    assert.equal(new Date(db.calls[0].params[0]).toISOString(), new Date(NOW - 168 * 3600000).toISOString());
 
     const noDb = await new FundamentalsService(null, { now: () => NOW, ttlHours: 12 }).cacheStats();
     assert.deepEqual(noDb, { available: false, symbols: 0, fresh: 0, stale: 0, latestFetchedAt: null, ttlHours: 12 });

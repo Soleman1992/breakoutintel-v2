@@ -3,11 +3,12 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const UniverseService = require('../src/services/universeService');
+const { UNIVERSE } = require('../src/services/universe');
 const { parseCsv } = require('../src/holdings/csvParser');
 
 describe('UniverseService', () => {
   const NOW = 1704067200000; // 2024-01-01 00:00:00 UTC
-  const fakeDb = async (queryFn) => {
+  const fakeDb = (queryFn) => {
     const calls = [];
     return {
       query: async (text, params) => {
@@ -86,7 +87,7 @@ describe('UniverseService', () => {
     });
 
     test('throws on missing header', () => {
-      const csv = 'SYMBOL,NOT NAME\nRELIANCE,Reliance';
+      const csv = 'NOTSYM,NOT NAME\nRELIANCE,Reliance';
       assert.throws(() => UniverseService.parseEquityListCsv(csv), /NSE equity list header not found/);
     });
   });
@@ -118,11 +119,13 @@ describe('UniverseService', () => {
     test('fallback to static on init without db', async () => {
       const service = new UniverseService(null, {
         now: () => NOW,
+        // Hermetic: never hit the real NSE from unit tests.
+        fetchText: async () => { throw new Error('offline'); },
       });
       await service.init();
       const payload = await service.getUniverse();
       assert.equal(payload.source, 'static-universe');
-      assert.equal(payload.total, 5); // UNIVERSE length
+      assert.equal(payload.total, UNIVERSE.length);
     });
 
     test('starts scheduler', () => {
@@ -159,7 +162,8 @@ describe('UniverseService', () => {
       assert.equal(payload.source, 'nse-equity-list');
       assert.equal(payload.entries[0].symbol, 'RELIANCE');
       assert.equal(payload.entries[0].sym, 'RELIANCE.NS');
-      assert.equal(payload.entries[0].name, 'Reliance Industries Ltd');
+      // Curated static metadata name wins over the raw CSV name.
+      assert.equal(payload.entries[0].name, 'Reliance Industries');
       assert.equal(service.lastRefresh.ok, true);
       assert.equal(service.lastRefresh.total, 3);
     });
@@ -188,10 +192,10 @@ describe('UniverseService', () => {
       assert.equal(payload.total, 2);
       assert.equal(payload.source, 'nse-bhavcopy');
       assert.equal(payload.entries[0].symbol, 'RELIANCE');
-      assert.equal(payload.entries[0].name, 'Reliance Industries Ltd');
+      assert.equal(payload.entries[0].name, 'Reliance Industries');
     });
 
-    test('falls back to static on all failures', async () => {
+    test('reports refresh failure and falls back to static on all failures', async () => {
       const failingNseData = {
         fetchStaticText: async () => { throw new Error('Network error'); },
         getBhavCopy: async () => { throw new Error('Bhav copy error'); },
@@ -203,8 +207,11 @@ describe('UniverseService', () => {
         now: () => NOW,
       });
       
-      const payload = await service.refresh();
-      assert.equal(payload.total, 5); // UNIVERSE length
+      await assert.rejects(() => service.refresh(), /NSE equity list unavailable/);
+      assert.equal(service.lastRefresh.ok, false);
+
+      const payload = await service.getUniverse({ refresh: true, allowFailure: true });
+      assert.equal(payload.total, UNIVERSE.length);
       assert.equal(payload.source, 'static-universe');
     });
   });
@@ -219,7 +226,8 @@ describe('UniverseService', () => {
       
       await service.refresh();
       
-      assert.equal(db.calls.length, 1);
+      // One batched upsert, then the deactivation UPDATE for missing symbols.
+      assert.equal(db.calls.length, 2);
       const insertCall = db.calls[0];
       assert.ok(insertCall.text.includes('INSERT INTO nse_universe'));
       assert.ok(insertCall.params.length > 0);
@@ -240,8 +248,8 @@ describe('UniverseService', () => {
       
       await service.refresh();
       
-      assert.equal(db.calls.length, 1);
-      const updateCall = db.calls[0];
+      assert.equal(db.calls.length, 2);
+      const updateCall = db.calls[1];
       assert.ok(updateCall.text.includes('UPDATE nse_universe SET active = FALSE'));
       assert.deepEqual(updateCall.params, [['RELIANCE', 'TCS', 'HDFCBANK']]);
     });
@@ -284,15 +292,17 @@ describe('UniverseService', () => {
         cacheTtlMs: 1800000, // 30 minutes
       });
       
-      // First call loads from DB
+      // First call loads from DB and kicks off a background refresh (stale).
       const payload1 = await service.getUniverse();
       assert.equal(payload1.source, 'test');
-      
-      // Second call triggers refresh
+
+      // Let the background refresh finish, then the cache serves the fresh list.
+      if (service._refreshing) await service._refreshing;
       const payload2 = await service.getUniverse();
       assert.equal(payload2.source, 'nse-equity-list');
-      
-      assert.equal(db.calls.length, 2);
+
+      // 1 DB load + 1 batched upsert + 1 deactivation UPDATE.
+      assert.equal(db.calls.length, 3);
     });
 
     test('handles database errors gracefully', async () => {
@@ -303,9 +313,10 @@ describe('UniverseService', () => {
         now: () => NOW,
       });
       
+      // DB failure falls through to a live NSE fetch instead of failing.
       const payload = await service.getUniverse();
-      assert.equal(payload.source, 'static-universe');
-      assert.equal(payload.total, 5);
+      assert.equal(payload.source, 'nse-equity-list');
+      assert.equal(payload.total, 3);
     });
   });
 
