@@ -35,6 +35,7 @@ let barSync = null;            // EOD OHLCV refresh (symbol_bars)
 let fundamentals = null;       // Screener/Yahoo fundamentals cache service
 let scannerDirectory = null;   // 28-scanner research directory
 const runnerClaims = new Map(); // symbol -> expiry ms; claimed by external fetchers (GH runners)
+const ghDispatchState = { enabled: false, dispatches: 0, lastDispatchAt: null, lastError: null, lastSkipReason: null, fresh: null, missing: null, total: null };
 let holdingsAuthed = false;   // Holdings module auth gate (PR-0)
 let brokerHoldings = null;    // Holdings Intelligence service (PR-1a)
 let holdingsAnalytics = null; // Holdings allocation / risk / health (PR-1b)
@@ -1404,6 +1405,82 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
     }
   })();
 }
+
+// ── GitHub Actions dispatch: fill fundamentals from fresh runner egress IPs ──
+// Render's own IP is capped by Screener (~8 per window), so while the cache is
+// incomplete the app dispatches the `fundamentals-fill.yml` workflow at a steady
+// cadence. Each run fans out 8 shards that claim missing symbols via
+// /cron/fundamentals/next and POST snapshots to /cron/fundamentals/ingest.
+// Requires a GitHub token with Actions:write on the repo (GH_DISPATCH_TOKEN).
+if (process.env.GH_DISPATCH_DISABLED !== 'true' && process.env.GH_DISPATCH_TOKEN && fundamentals && universeService && typeof universeService.getUniverse === 'function') {
+  (async () => {
+    try {
+      const axios = require('axios');
+      const ghRepo = process.env.GH_DISPATCH_REPO || 'Soleman1992/breakoutintel-v2';
+      const ghWorkflow = process.env.GH_DISPATCH_WORKFLOW || 'fundamentals-fill.yml';
+      const intervalMs = Math.min(Math.max(parseInt(process.env.GH_DISPATCH_INTERVAL_MS || '240000', 10) || 240000, 60000), 3600000);
+      const maxCount = Math.min(Math.max(parseInt(process.env.GH_DISPATCH_MAX_COUNT || '25', 10) || 25, 1), 25);
+      const shards = 8;
+      const dispatchUrl = `https://api.github.com/repos/${ghRepo}/actions/workflows/${encodeURIComponent(ghWorkflow)}/dispatches`;
+      ghDispatchState.enabled = true;
+      console.log('[GH Dispatch] Enabled for', ghWorkflow, 'every', Math.round(intervalMs / 1000) + 's');
+
+      const tick = async () => {
+        try {
+          const universe = await universeService.getUniverse();
+          const symbols = universe.entries.map(e => String(e.sym || '').replace(/\.NS$/i, '').toUpperCase()).filter(Boolean);
+          if (!symbols.length) return;
+          const stats = await fundamentals.cacheStats(symbols);
+          if (stats.available === false) {
+            ghDispatchState.lastSkipReason = 'cacheStats unavailable: ' + (stats.error || 'unknown');
+            return;
+          }
+          const fresh = stats.fresh || 0;
+          const missing = Math.max(0, symbols.length - fresh);
+          ghDispatchState.fresh = fresh;
+          ghDispatchState.total = symbols.length;
+          ghDispatchState.missing = missing;
+          if (missing <= 0) {
+            ghDispatchState.lastSkipReason = 'cache complete';
+            return;
+          }
+          const count = Math.min(maxCount, Math.max(1, Math.ceil(missing / shards)));
+          const resp = await axios.post(dispatchUrl, { ref: 'main', inputs: { count: String(count) } }, {
+            headers: {
+              Authorization: `Bearer ${process.env.GH_DISPATCH_TOKEN}`,
+              Accept: 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'breakoutintel-fundamentals-dispatch/1.0',
+            },
+            timeout: 20000,
+            validateStatus: () => true,
+          });
+          if (resp.status === 204) {
+            ghDispatchState.dispatches++;
+            ghDispatchState.lastDispatchAt = new Date().toISOString();
+            ghDispatchState.lastError = null;
+            ghDispatchState.lastSkipReason = null;
+            console.log('[GH Dispatch] Triggered', ghWorkflow, 'count=' + count, 'missing=' + missing);
+          } else {
+            const body = typeof resp.data === 'string' ? resp.data : JSON.stringify(resp.data || {});
+            ghDispatchState.lastError = `HTTP ${resp.status}: ${String(body).slice(0, 200)}`;
+            console.warn('[GH Dispatch] Failed:', ghDispatchState.lastError);
+          }
+        } catch (e) {
+          ghDispatchState.lastError = e.message;
+          console.warn('[GH Dispatch] Error:', e.message);
+        }
+      };
+
+      while (true) {
+        await tick();
+        await new Promise(res => setTimeout(res, intervalMs));
+      }
+    } catch (e) {
+      console.warn('[GH Dispatch] Initialization error:', e.message);
+    }
+  })();
+}
       if (!db) {
         console.warn('[ScannerDirectory] DATABASE_URL missing — cached fundamentals unavailable until configured');
       }
@@ -1802,7 +1879,7 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
     if (!fundamentals) {
       return res.status(503).json({ ok: false, error: 'Fundamentals service not configured' });
     }
-    res.json({ ok: true, sync: fundamentals.syncStatus() });
+    res.json({ ok: true, sync: fundamentals.syncStatus(), ghDispatch: ghDispatchState });
   });
 
   // GET /cron/fundamentals/next — auth; hand out the next N missing/stale
