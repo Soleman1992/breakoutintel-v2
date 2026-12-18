@@ -39,4 +39,7 @@ jobs:
           APP_URL: https://breakoutintel-v2.onrender.com
           COUNT: ${{ inputs.count || '8' }}
           FUNDAMENTALS_THROTTLE_MS: '3500'
-        run: node backend/scripts/fundamentalsFill.js
+        run: |
+          # Desync shards so edge/bot filters see uncorrelated traffic.
+          sleep $((RANDOM % 30))
+          node backend/scripts/fundamentalsFill.js

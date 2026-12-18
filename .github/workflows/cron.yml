@@ -67,9 +67,14 @@ jobs:
             force="${FORCE_INPUT:-0}"
             url="$url?force=$force"
           fi
+          # Render free tier may be asleep (cold start ~60s); wake it first.
+          base="https://breakoutintel-v2.onrender.com"
+          echo "Warming up service"
+          curl --silent --show-error --retry 6 --retry-all-errors --retry-delay 10 \
+            --max-time 240 -o /dev/null "$base/health" || true
           echo "Triggering /cron/$job"
           curl --fail-with-body --silent --show-error \
-            --retry 3 --retry-all-errors --retry-delay 15 --max-time 600 \
+            --retry 5 --retry-all-errors --retry-delay 20 --max-time 600 \
             -X POST "$url" \
             -H "Authorization: Bearer $CRON_SECRET" \
             -H "Accept: application/json"

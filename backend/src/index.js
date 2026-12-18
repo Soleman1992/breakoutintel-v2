@@ -1022,6 +1022,30 @@ async function start() {
     console.log('└─────────────────────────────────────────────┘');
   });
 
+  // ── Free-tier keep-alive ─────────────────────────────────────────────────
+  // Render free instances spin down after ~15 min without inbound HTTP, and
+  // GitHub scheduled cron is often delayed well past its 5-minute cadence, so
+  // cron fills used to hit a sleeping instance (503s). Ping our own public
+  // /health every 10 min to stay warm. Disable with KEEPALIVE_DISABLED=true.
+  if (process.env.KEEPALIVE_DISABLED !== 'true' && process.env.RENDER_EXTERNAL_URL) {
+    const keepAliveUrl = `${String(process.env.RENDER_EXTERNAL_URL).replace(/\/+$/, '')}/health`;
+    const axios = require('axios');
+    const keepAlivePing = async () => {
+      try {
+        const r = await axios.get(keepAliveUrl, {
+          timeout: 30000,
+          headers: { 'User-Agent': 'breakoutintel-keepalive/1.0' },
+          validateStatus: () => true,
+        });
+        if (r.status >= 400) console.warn('[KeepAlive] ping status', r.status);
+      } catch (e) {
+        console.warn('[KeepAlive] ping failed:', e.message);
+      }
+    };
+    setInterval(keepAlivePing, 10 * 60 * 1000);
+    console.log('[KeepAlive] self-ping enabled →', keepAliveUrl);
+  }
+
   // 2. Connect Redis (optional — MUST NOT block startup)
   //
   // It previously did block, despite the comment. The reconnect strategy always
