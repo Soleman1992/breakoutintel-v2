@@ -14,14 +14,12 @@ on:
         default: '8'
         required: false
 
-concurrency:
-  group: fundamentals-fill
-  cancel-in-progress: false
-
 jobs:
   fill:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Fail fast so a hung runner step cannot pin a shard for long; claimed
+    # symbols expire server-side (15 min) and are picked up by the next run.
+    timeout-minutes: 6
     strategy:
       fail-fast: false
       matrix:
