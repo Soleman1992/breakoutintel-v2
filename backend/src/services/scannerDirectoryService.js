@@ -57,6 +57,131 @@ function publicDefinition(def) {
   return rest;
 }
 
+function numOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function toNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function round2(v) {
+  const n = toNum(v);
+  return n == null ? null : Math.round(n * 100) / 100;
+}
+
+function dateOnly(iso) {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : null;
+}
+
+function capBucket(marketCapCr) {
+  const mc = toNum(marketCapCr);
+  if (mc == null || mc <= 0) return null;
+  if (mc >= 20000) return 'Large';
+  if (mc >= 5000) return 'Mid';
+  if (mc >= 1000) return 'Small';
+  return 'Micro';
+}
+
+const FUNDAMENTAL_METRIC_KEYS = [
+  ['marketCapCr', 'marketCapCr'],
+  ['currentPrice', 'currentPrice'],
+  ['pe', 'pe'],
+  ['industryPe', 'industryPe'],
+  ['pegRatio', 'pegRatio'],
+  ['priceToBook', 'priceToBook'],
+  ['bookValue', 'bookValue'],
+  ['rocePct', 'rocePct'],
+  ['roePct', 'roePct'],
+  ['debtToEquity', 'debtToEquity'],
+  ['opmPct', 'opmPct'],
+  ['avgOpm5YPct', 'avgOpm5YPct'],
+  ['dividendYieldPct', 'dividendYieldPct'],
+  ['earningsYieldPct', 'earningsYieldPct'],
+  ['salesGrowth3Pct', 'salesGrowth3Pct'],
+  ['salesGrowth5Pct', 'salesGrowth5Pct'],
+  ['salesGrowth10Pct', 'salesGrowth10Pct'],
+  ['profitGrowth3Pct', 'profitGrowth3Pct'],
+  ['profitGrowth5Pct', 'profitGrowth5Pct'],
+  ['profitGrowth10Pct', 'profitGrowth10Pct'],
+  ['promoterHoldingPct', 'promoterHoldingPct'],
+  ['fiiHoldingPct', 'fiiHoldingPct'],
+  ['diiHoldingPct', 'diiHoldingPct'],
+  ['high52', 'high52'],
+  ['low52', 'low52'],
+  ['priceVs52wHighPct', 'priceVs52wHighPct'],
+];
+
+const SWING_METRIC_KEYS = [
+  ['sma50', 'sma50'],
+  ['sma150', 'sma150'],
+  ['sma200', 'sma200'],
+  ['sma200Prev1M', 'sma200Prev1M'],
+  ['high52', 'high52'],
+  ['low52', 'low52'],
+  ['return6MPct', 'return6MPct'],
+  ['benchmarkReturn6MPct', 'benchmarkReturn6MPct'],
+  ['relativeStrength6MPct', 'relativeStrength6MPct'],
+  ['volumeRatio20', 'volumeRatio20'],
+  ['atr14', 'atr14'],
+  ['atr14ChangePct', 'atr14ChangePct'],
+  ['rsi2', 'rsi2'],
+  ['barsCount', 'barsCount'],
+];
+
+function pickMetrics(facts, keys) {
+  const out = {};
+  for (const [outKey, factKey] of keys) {
+    const v = round2(facts[factKey]);
+    if (v != null) out[outKey] = v;
+  }
+  return out;
+}
+
+function fundamentalQuote(facts, price, fetchedAt) {
+  if (price && price.close != null) {
+    return {
+      price: round2(price.close),
+      prevClose: round2(price.prevClose),
+      changePct: round2(price.changePct),
+      asOf: price.date || null,
+      source: 'bar',
+    };
+  }
+  const snap = round2(facts.currentPrice);
+  if (snap == null) return null;
+  return {
+    price: snap,
+    prevClose: null,
+    changePct: null,
+    asOf: dateOnly(fetchedAt),
+    source: 'screener',
+  };
+}
+
+function swingQuote(facts) {
+  const price = round2(facts.close);
+  if (price == null) return null;
+  const prev = round2(facts.prevClose);
+  const changePct = prev != null && prev > 0 && facts.close != null
+    ? round2(((facts.close - facts.prevClose) / facts.prevClose) * 100)
+    : null;
+  return {
+    price,
+    prevClose: prev,
+    changePct,
+    asOf: facts.lastBarDate || null,
+    source: 'bar',
+  };
+}
+
 class ScannerDirectoryService {
   constructor(opts = {}) {
     this.db = opts.db || null;
@@ -70,6 +195,7 @@ class ScannerDirectoryService {
     this.benchmarkCacheTtlMs = opts.benchmarkCacheTtlMs ?? envInt('SCANNER_DIRECTORY_BENCHMARK_TTL_MS', 15 * 60 * 1000, 0, 24 * 3600 * 1000);
     this._technicalCache = null;
     this._benchmarkCache = null;
+    this._priceCache = null;
   }
 
   definitions() {
@@ -215,6 +341,42 @@ class ScannerDirectoryService {
     return context;
   }
 
+  async _loadPriceContext(entries = this.universe, universeVersion = null, opts = {}) {
+    const force = opts.refresh === true || opts.refreshTechnical === true || opts.refreshPrices === true;
+    const now = this.now();
+    const cacheVersion = universeVersion || `n:${entries.length}`;
+    if (!force && this._priceCache && this._priceCache.version === cacheVersion && now - this._priceCache.at < this.technicalCacheTtlMs) {
+      return this._priceCache.map;
+    }
+
+    const baseSymbols = [...new Set(entries.map(e => baseSymbol(e.sym)).filter(Boolean))];
+    const map = new Map();
+    if (this.barStore && typeof this.barStore.getDailyMany === 'function') {
+      try {
+        const barsMap = await this.barStore.getDailyMany(baseSymbols, 2);
+        for (const [sym, bars] of barsMap || []) {
+          if (!Array.isArray(bars) || !bars.length) continue;
+          const last = bars[bars.length - 1];
+          const prev = bars.length > 1 ? bars[bars.length - 2] : null;
+          const close = toNum(last?.c);
+          if (close == null || close <= 0) continue;
+          const prevClose = prev ? toNum(prev.c) : null;
+          const t = toNum(last.t);
+          map.set(sym, {
+            close,
+            prevClose: prevClose != null && prevClose > 0 ? prevClose : null,
+            changePct: prevClose != null && prevClose > 0 ? ((close - prevClose) / prevClose) * 100 : null,
+            date: t != null ? new Date(t).toISOString().slice(0, 10) : null,
+          });
+        }
+      } catch (e) {
+        console.warn('[ScannerDirectory] price context bars read failed:', e.message);
+      }
+    }
+    this._priceCache = { at: now, map, version: cacheVersion };
+    return map;
+  }
+
   _coverageFor(def, ctx, contexts, evaluated, entries) {
     if (def.category === 'fundamental') {
       let cached = 0;
@@ -331,8 +493,15 @@ class ScannerDirectoryService {
           item.fundamentalFetchedAt = m?.fetchedAt || null;
           item.fundamentalStale = m ? m.stale : true;
           item.fundamentalAgeHours = m && m.ageHours != null ? Math.round(m.ageHours * 10) / 10 : null;
+          item.marketCapCr = round2(facts.marketCapCr);
+          if (!item.cap) item.cap = capBucket(facts.marketCapCr);
+          const price = contexts.prices instanceof Map ? contexts.prices.get(base) : null;
+          item.quote = fundamentalQuote(facts, price, item.fundamentalFetchedAt);
+          item.metrics = pickMetrics(facts, FUNDAMENTAL_METRIC_KEYS);
         } else {
           item.priceAsOf = facts.lastBarDate || null;
+          item.quote = swingQuote(facts);
+          item.metrics = pickMetrics(facts, SWING_METRIC_KEYS);
         }
         matches.push(item);
       } else if (ev.status === 'not_matched') {
@@ -397,6 +566,7 @@ class ScannerDirectoryService {
     if (def.category === 'fundamental') {
       contexts.fundamental = await this._loadFundamentalContext(entries);
       entries = this._mergeEntries(entries, contexts.fundamental);
+      contexts.prices = await this._loadPriceContext(entries, u.version, opts);
     } else {
       contexts.technical = await this._loadTechnicalContext(entries, u.version, opts);
     }

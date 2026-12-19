@@ -392,3 +392,128 @@ describe('ScannerDirectoryService directory and edge cases', () => {
     assert.equal(d.syncStatus, null);
   });
 });
+
+describe('ScannerDirectoryService match enrichment', () => {
+  function passFacts(extra = {}) {
+    return {
+      rocePct: 25, profitGrowth5Pct: 20, salesGrowth5Pct: 16, debtToEquity: 0.2,
+      marketCapCr: 1000, ...extra,
+    };
+  }
+
+  test('fundamental matches attach bar quote, curated metrics and computed cap bucket', async () => {
+    const universe = [
+      { sym: 'TINY.NS', name: 'Tiny Ltd', sector: 'IT', industry: 'Software' },
+      { sym: 'MEGA.NS', name: 'Mega Ltd', sector: 'IT', industry: 'Software' },
+    ];
+    const records = new Map([
+      ['TINY', {
+        facts: passFacts({ marketCapCr: 800, currentPrice: 99, pe: 12.5, high52: 120.25, low52: 60.1, promoterHoldingPct: 55.5, roePct: null }),
+        fetchedAt: '2026-12-15T20:00:00.000Z', stale: false,
+      }],
+      ['MEGA', {
+        facts: passFacts({ marketCapCr: 25000, currentPrice: 50 }),
+        fetchedAt: '2026-12-14T20:00:00.000Z', stale: true,
+      }],
+    ]);
+    const barCalls = [];
+    const barStore = {
+      async getDailyMany(symbols, limit) {
+        barCalls.push([symbols, limit]);
+        return new Map([['TINY', [
+          { t: Date.UTC(2026, 11, 14), c: 100, h: 101, l: 99, v: 5000 },
+          { t: Date.UTC(2026, 11, 15), c: 101.5, h: 102, l: 100, v: 6000 },
+        ]]]);
+      },
+    };
+    const svc = new ScannerDirectoryService({
+      db: {}, universe, fundamentals: makeFundamentals(records), barStore, now: () => NOW,
+    });
+
+    const r = await svc.runScanner('qglp-core');
+    assert.deepEqual(barCalls, [[['TINY', 'MEGA'], 2]]);
+    const tiny = r.matches.find(m => m.symbol === 'TINY');
+    const mega = r.matches.find(m => m.symbol === 'MEGA');
+
+    assert.equal(tiny.cap, 'Micro');
+    assert.equal(tiny.marketCapCr, 800);
+    assert.deepEqual(tiny.quote, {
+      price: 101.5, prevClose: 100, changePct: 1.5, asOf: '2026-12-15', source: 'bar',
+    });
+    assert.equal(tiny.metrics.rocePct, 25);
+    assert.equal(tiny.metrics.pe, 12.5);
+    assert.equal(tiny.metrics.high52, 120.25);
+    assert.equal(tiny.metrics.low52, 60.1);
+    assert.equal(tiny.metrics.promoterHoldingPct, 55.5);
+    assert.equal(tiny.metrics.marketCapCr, 800);
+    assert.equal('roePct' in tiny.metrics, false);
+    assert.equal('salesGrowth10Pct' in tiny.metrics, false);
+
+    assert.equal(mega.cap, 'Large');
+    assert.equal(mega.marketCapCr, 25000);
+    assert.deepEqual(mega.quote, {
+      price: 50, prevClose: null, changePct: null, asOf: '2026-12-14', source: 'screener',
+    });
+    assert.equal(mega.metrics.marketCapCr, 25000);
+
+    await svc.runScanner('graham-deep-value');
+    assert.equal(barCalls.length, 1);
+    await svc.runScanner('graham-deep-value', { refresh: true });
+    assert.equal(barCalls.length, 2);
+  });
+
+  test('bar store failure does not break fundamental matching and falls back to snapshot price', async () => {
+    const universe = [{ sym: 'TINY.NS', name: 'Tiny Ltd', sector: 'IT', industry: 'Software', cap: 'Small' }];
+    const records = new Map([
+      ['TINY', { facts: passFacts({ marketCapCr: 800, currentPrice: 99 }), fetchedAt: '2026-12-15T20:00:00.000Z', stale: false }],
+    ]);
+    let calls = 0;
+    const barStore = { async getDailyMany() { calls++; throw new Error('symbol_bars missing'); } };
+    const svc = new ScannerDirectoryService({
+      db: {}, universe, fundamentals: makeFundamentals(records), barStore, now: () => NOW,
+    });
+
+    const r = await svc.runScanner('qglp-core');
+    assert.equal(r.matches.length, 1);
+    const m = r.matches[0];
+    assert.equal(m.cap, 'Small');
+    assert.deepEqual(m.quote, {
+      price: 99, prevClose: null, changePct: null, asOf: '2026-12-15', source: 'screener',
+    });
+    assert.equal(m.metrics.currentPrice, 99);
+    assert.equal(calls, 1);
+    await svc.runScanner('graham-deep-value');
+    assert.equal(calls, 1);
+  });
+
+  test('swing matches attach quote and technical metrics from stored bars without extra bar reads', async () => {
+    const universe = [
+      { sym: 'STOCK.NS', name: 'Stock', sector: 'IT', industry: 'Software', cap: 'Mid' },
+      { sym: 'NOBARS.NS', name: 'No Bars', sector: 'IT', industry: 'Software', cap: 'Mid' },
+    ];
+    const barCalls = [];
+    const barStore = {
+      async getDailyMany(symbols, limit) {
+        barCalls.push([symbols, limit]);
+        return new Map([['STOCK', risingBars(300)]]);
+      },
+    };
+    const market = { async _fetchYahooOHLCV() { return benchmarkBars(300); } };
+    const svc = new ScannerDirectoryService({
+      db: {}, universe, barStore, market, now: () => NOW,
+    });
+
+    const r = await svc.runScanner('oneil-breakout');
+    assert.deepEqual(barCalls, [[['STOCK', 'NOBARS'], 300]]);
+    const m = r.matches[0];
+    assert.equal(m.quote.price, 252);
+    assert.equal(m.quote.prevClose, 249);
+    assert.equal(m.quote.changePct, 1.2);
+    assert.equal(m.quote.asOf, m.priceAsOf);
+    assert.equal(m.quote.source, 'bar');
+    for (const key of ['sma50', 'sma150', 'sma200', 'high52', 'low52', 'return6MPct', 'relativeStrength6MPct', 'volumeRatio20', 'atr14', 'rsi2', 'barsCount']) {
+      assert.equal(typeof m.metrics[key], 'number', `metrics.${key} should be numeric`);
+    }
+    assert.equal(m.metrics.barsCount, 300);
+  });
+});

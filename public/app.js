@@ -4162,7 +4162,10 @@ var sdState = {
   detail: null,
   detailLoading: false,
   detailErr: null,
-  detailToken: 0
+  detailToken: 0,
+  matchSort: 'mcap',
+  matchQuery: '',
+  matchExpanded: false
 };
 
 function sdFindDef(id) {
@@ -4369,6 +4372,22 @@ function sdBindActions(root) {
   root.querySelectorAll('[data-sd-reload]').forEach(function(el) {
     el.addEventListener('click', function() { sdReload(false); });
   });
+  var mq = root.querySelector('#sd-match-q');
+  if (mq) {
+    mq.addEventListener('input', function() {
+      sdState.matchQuery = mq.value;
+      sdState.matchExpanded = false;
+      sdRenderMatchesList();
+    });
+  }
+  var ms = root.querySelector('#sd-match-sort');
+  if (ms) {
+    ms.addEventListener('change', function() {
+      sdState.matchSort = ms.value;
+      sdRenderMatchesList();
+    });
+  }
+  sdMatchBindList(root);
 }
 
 function sdCardHtml(def) {
@@ -4484,6 +4503,9 @@ async function sdOpen(id, refresh) {
   sdState.detail = null;
   sdState.detailLoading = true;
   sdState.detailErr = null;
+  sdState.matchSort = 'mcap';
+  sdState.matchQuery = '';
+  sdState.matchExpanded = false;
   sdShowDirectoryArea();
   sdRenderDetail();
   var main = document.getElementById('main');
@@ -4569,52 +4591,306 @@ function sdCriterionHtml(c) {
   '</div>';
 }
 
-function sdMatchesHtml(d) {
-  var matches = Array.isArray(d.matches) ? d.matches.slice() : [];
-  var sc = d.scanner || {};
-  matches.sort(function(a, b) {
-    return String(a.symbol).localeCompare(String(b.symbol));
+var SD_MATCH_LIMIT = 50;
+
+function sdFmtPx(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '—';
+  return '₹' + v.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+}
+
+function sdFmtCr(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '—';
+  if (v >= 100000) return '₹' + sdFmtNum(v / 100000) + ' L Cr';
+  return '₹' + sdFmtNum(v) + ' Cr';
+}
+
+function sdFmtPct(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '—';
+  return sdFmtNum(v) + '%';
+}
+
+function sdFmtSignedPct(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '—';
+  return (v > 0 ? '+' : '') + sdFmtNum(v) + '%';
+}
+
+function sdChgCls(v) {
+  if (typeof v !== 'number' || !isFinite(v) || v === 0) return '';
+  return v > 0 ? 'up' : 'dn';
+}
+
+function sdMatchQuotedNum(m, key) {
+  var v = m && m.metrics ? m.metrics[key] : null;
+  return (typeof v === 'number' && isFinite(v)) ? v : null;
+}
+
+function sdSortMatches(list) {
+  var sort = sdState.matchSort || 'mcap';
+  var numOf = function(v) { return (typeof v === 'number' && isFinite(v)) ? v : null; };
+  var bySym = function(a, b) { return String(a.symbol).localeCompare(String(b.symbol)); };
+  return list.sort(function(a, b) {
+    if (sort === 'symbol') return bySym(a, b);
+    if (sort === 'name') return String(a.name || a.symbol).localeCompare(String(b.name || b.symbol));
+    if (sort === 'change') {
+      var ca = numOf(a.quote && a.quote.changePct);
+      var cb = numOf(b.quote && b.quote.changePct);
+      if (ca == null && cb == null) return bySym(a, b);
+      if (ca == null) return 1;
+      if (cb == null) return -1;
+      return (cb - ca) || bySym(a, b);
+    }
+    if (sort === 'pe') {
+      var pa = sdMatchQuotedNum(a, 'pe');
+      var pb = sdMatchQuotedNum(b, 'pe');
+      if (pa == null && pb == null) return bySym(a, b);
+      if (pa == null) return 1;
+      if (pb == null) return -1;
+      return (pa - pb) || bySym(a, b);
+    }
+    if (sort === 'roce') {
+      var ra = sdMatchQuotedNum(a, 'rocePct');
+      var rb = sdMatchQuotedNum(b, 'rocePct');
+      if (ra == null && rb == null) return bySym(a, b);
+      if (ra == null) return 1;
+      if (rb == null) return -1;
+      return (rb - ra) || bySym(a, b);
+    }
+    var ma = numOf(a.marketCapCr != null ? a.marketCapCr : sdMatchQuotedNum(a, 'marketCapCr'));
+    var mb = numOf(b.marketCapCr != null ? b.marketCapCr : sdMatchQuotedNum(b, 'marketCapCr'));
+    if (ma == null && mb == null) return bySym(a, b);
+    if (ma == null) return 1;
+    if (mb == null) return -1;
+    return (mb - ma) || bySym(a, b);
   });
-  if (!matches.length) {
-    var ins = d.universe && d.universe.insufficient ? d.universe.insufficient : 0;
+}
+
+function sdFilteredMatches(d) {
+  var matches = Array.isArray(d && d.matches) ? d.matches.slice() : [];
+  var q = String(sdState.matchQuery || '').trim().toLowerCase();
+  if (q) {
+    matches = matches.filter(function(m) {
+      var hay = [m.symbol, m.name, m.sector, m.industry, m.cap, (m.quote && m.quote.asOf)].join(' ').toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+  return sdSortMatches(matches);
+}
+
+function sdMatchCountText(d) {
+  var total = Array.isArray(d && d.matches) ? d.matches.length : 0;
+  var shown = sdFilteredMatches(d).length;
+  if (shown === total) return total + (total === 1 ? ' match' : ' matches');
+  return shown + ' of ' + total + ' matches';
+}
+
+function sdMatchesToolbarHtml(d) {
+  var current = sdState.matchSort || 'mcap';
+  var sorts = [
+    ['mcap', 'Sort: Market cap (high → low)'],
+    ['symbol', 'Sort: Symbol (A → Z)'],
+    ['name', 'Sort: Name (A → Z)'],
+    ['change', 'Sort: Day change (high → low)'],
+    ['pe', 'Sort: P/E (low → high)'],
+    ['roce', 'Sort: ROCE (high → low)']
+  ];
+  var opts = sorts.map(function(s) {
+    return '<option value="' + s[0] + '"' + (current === s[0] ? ' selected' : '') + '>' + escHtml(s[1]) + '</option>';
+  }).join('');
+  return '<div class="sd-matches-bar">' +
+    '<input id="sd-match-q" class="sd-search sd-match-q" type="search" placeholder="Filter by symbol, name, sector…" value="' + escHtml(sdState.matchQuery || '') + '" autocomplete="off">' +
+    '<select id="sd-match-sort" class="sd-search sd-match-sort" title="Sort matches">' + opts + '</select>' +
+    '<span class="sd-match-count" id="sd-match-count">' + escHtml(sdMatchCountText(d)) + '</span>' +
+  '</div>';
+}
+
+function sdSnapItemHtml(label, value, cls) {
+  if (value == null || value === '' || value === '—') return '';
+  return '<div class="sd-snap-item' + (cls ? ' ' + cls : '') + '">' +
+    '<div class="sd-snap-l">' + escHtml(label) + '</div>' +
+    '<div class="sd-snap-v">' + escHtml(value) + '</div>' +
+  '</div>';
+}
+
+function sdSnapHtml(m, sc) {
+  var mt = m.metrics || {};
+  var q = m.quote || {};
+  var isSwing = sc.category === 'swing';
+  var num = function(v) { return (typeof v === 'number' && isFinite(v)) ? v : null; };
+  var items = [];
+  var add = function(label, text, cls) {
+    if (text == null || text === '' || text === '—') return;
+    items.push(sdSnapItemHtml(label, text, cls));
+  };
+
+  if (num(q.price) != null) add('Price', sdFmtPx(q.price), 'strong');
+  if (num(q.changePct) != null) add('Day change', sdFmtSignedPct(q.changePct), sdChgCls(q.changePct));
+  if (num(q.prevClose) != null) add('Prev close', sdFmtPx(q.prevClose));
+  if (q.asOf) add('Price date', q.asOf + (q.source === 'screener' ? ' · Screener snapshot' : ' · stored daily bar'));
+
+  if (isSwing) {
+    add('50-DMA', sdFmtPx(mt.sma50));
+    add('150-DMA', sdFmtPx(mt.sma150));
+    add('200-DMA', sdFmtPx(mt.sma200));
+    add('200-DMA 1M ago', sdFmtPx(mt.sma200Prev1M));
+    add('52W high', sdFmtPx(mt.high52));
+    add('52W low', sdFmtPx(mt.low52));
+    add('6M return', sdFmtSignedPct(mt.return6MPct), sdChgCls(mt.return6MPct));
+    add('Nifty 500 6M', sdFmtSignedPct(mt.benchmarkReturn6MPct), sdChgCls(mt.benchmarkReturn6MPct));
+    add('RS vs Nifty 500', sdFmtSignedPct(mt.relativeStrength6MPct), sdChgCls(mt.relativeStrength6MPct));
+    add('Volume / 20D avg', num(mt.volumeRatio20) != null ? sdFmtNum(mt.volumeRatio20) + '×' : null);
+    add('ATR(14)', sdFmtNum(mt.atr14));
+    add('ATR change (20D)', sdFmtSignedPct(mt.atr14ChangePct), sdChgCls(mt.atr14ChangePct));
+    add('RSI(2)', sdFmtNum(mt.rsi2));
+    add('Bars stored', sdFmtNum(mt.barsCount));
+  } else {
+    add('Market cap', sdFmtCr(mt.marketCapCr));
+    add('P/E', sdFmtNum(mt.pe));
+    add('Industry P/E', sdFmtNum(mt.industryPe));
+    add('PEG', sdFmtNum(mt.pegRatio));
+    add('P/B', sdFmtNum(mt.priceToBook));
+    add('Book value', num(mt.bookValue) != null ? sdFmtPx(mt.bookValue) : null);
+    add('ROCE', sdFmtPct(mt.rocePct));
+    add('ROE', sdFmtPct(mt.roePct));
+    add('Debt / equity', num(mt.debtToEquity) != null ? sdFmtNum(mt.debtToEquity) + '×' : null);
+    add('OPM', sdFmtPct(mt.opmPct));
+    add('5Y avg OPM', sdFmtPct(mt.avgOpm5YPct));
+    add('Dividend yield', sdFmtPct(mt.dividendYieldPct));
+    add('Earnings yield', sdFmtPct(mt.earningsYieldPct));
+    add('Sales growth 3Y', num(mt.salesGrowth3Pct) != null ? sdFmtSignedPct(mt.salesGrowth3Pct) : null);
+    add('Sales growth 5Y', num(mt.salesGrowth5Pct) != null ? sdFmtSignedPct(mt.salesGrowth5Pct) : null);
+    add('Sales growth 10Y', num(mt.salesGrowth10Pct) != null ? sdFmtSignedPct(mt.salesGrowth10Pct) : null);
+    add('Profit growth 3Y', num(mt.profitGrowth3Pct) != null ? sdFmtSignedPct(mt.profitGrowth3Pct) : null);
+    add('Profit growth 5Y', num(mt.profitGrowth5Pct) != null ? sdFmtSignedPct(mt.profitGrowth5Pct) : null);
+    add('Profit growth 10Y', num(mt.profitGrowth10Pct) != null ? sdFmtSignedPct(mt.profitGrowth10Pct) : null);
+    add('Promoter holding', sdFmtPct(mt.promoterHoldingPct));
+    add('FII holding', sdFmtPct(mt.fiiHoldingPct));
+    add('DII holding', sdFmtPct(mt.diiHoldingPct));
+    add('52W high', sdFmtPx(mt.high52));
+    add('52W low', sdFmtPx(mt.low52));
+  }
+
+  if (!items.length) return '';
+  return '<div class="sd-snap">' +
+    '<div class="sd-snap-h">Stock snapshot <small>' + escHtml((m.name || m.symbol) + ' · ' + m.symbol) + '</small></div>' +
+    '<div class="sd-snap-grid">' + items.join('') + '</div>' +
+  '</div>';
+}
+
+function sdMatchHtml(m, sc) {
+  var isSwing = sc.category === 'swing';
+  var q = m.quote || {};
+  var mt = m.metrics || {};
+  var metaBits = [];
+  if (sc.id === 'volume-surge-delivery') {
+    metaBits.push('technical pass only — delivery confirmation pending manual check');
+  }
+  if (m.sector) metaBits.push(m.sector);
+  if (m.cap) metaBits.push(m.cap + ' cap');
+  if (m.industry && m.industry !== m.sector) metaBits.push(m.industry);
+  if (m.passCount != null && m.totalCount != null) metaBits.push(m.passCount + '/' + m.totalCount + ' passed');
+  if (m.fundamentalFetchedAt) {
+    metaBits.push('Snapshot ' + sdFmtTime(m.fundamentalFetchedAt) + (m.fundamentalStale ? ' (stale)' : ''));
+  } else if (m.priceAsOf) {
+    metaBits.push('Price as of ' + m.priceAsOf);
+  }
+
+  var quoteBits = [];
+  if (typeof q.price === 'number' && isFinite(q.price)) {
+    quoteBits.push('<span class="sd-q-price">' + escHtml(sdFmtPx(q.price)) + '</span>');
+  }
+  if (typeof q.changePct === 'number' && isFinite(q.changePct)) {
+    quoteBits.push('<span class="sd-q-chg ' + sdChgCls(q.changePct) + '">' + escHtml(sdFmtSignedPct(q.changePct)) + '</span>');
+  }
+  var extraBits = [];
+  if (isSwing) {
+    if (typeof mt.sma50 === 'number') extraBits.push('50-DMA ' + sdFmtNum(mt.sma50));
+    if (typeof mt.sma200 === 'number') extraBits.push('200-DMA ' + sdFmtNum(mt.sma200));
+    if (typeof mt.relativeStrength6MPct === 'number') extraBits.push('RS 6M ' + sdFmtSignedPct(mt.relativeStrength6MPct));
+    if (typeof mt.rsi2 === 'number') extraBits.push('RSI(2) ' + sdFmtNum(mt.rsi2));
+  } else {
+    var mcap = typeof m.marketCapCr === 'number' ? m.marketCapCr : mt.marketCapCr;
+    if (typeof mcap === 'number') extraBits.push('MCap ' + sdFmtCr(mcap));
+    if (typeof mt.pe === 'number') extraBits.push('P/E ' + sdFmtNum(mt.pe));
+    if (typeof mt.rocePct === 'number') extraBits.push('ROCE ' + sdFmtPct(mt.rocePct));
+  }
+  if (q.asOf) extraBits.push('as of ' + q.asOf + (q.source === 'screener' ? ' (Screener snapshot)' : ''));
+
+  var passLabel = m.passCount != null && m.totalCount != null
+    ? m.passCount + '/' + m.totalCount + ' PASS'
+    : 'PASS';
+  var crits = (m.criteria || []).map(sdCriterionHtml).join('');
+
+  return '<details class="sd-match">' +
+    '<summary>' +
+      '<div class="sd-match-head">' +
+        '<div class="sd-match-title">' +
+          '<span class="sd-match-sym">' + escHtml(m.symbol) + '</span>' +
+          '<span class="sd-match-name">' + escHtml(m.name || m.symbol) + '</span>' +
+          '<span class="sd-match-tags">' + escHtml(metaBits.join(' · ')) + '</span>' +
+        '</div>' +
+        '<div class="sd-match-quote">' + quoteBits.join('') +
+          (extraBits.length ? '<span class="sd-q-meta">' + escHtml(extraBits.join(' · ')) + '</span>' : '') +
+        '</div>' +
+      '</div>' +
+      '<span class="sd-pill pass">' + escHtml(passLabel) + '</span>' +
+    '</summary>' +
+    sdSnapHtml(m, sc) +
+    '<div class="sd-match-body">' + crits + '</div>' +
+  '</details>';
+}
+
+function sdMatchBindList(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-sd-show-all]').forEach(function(el) {
+    el.addEventListener('click', function() {
+      sdState.matchExpanded = el.getAttribute('data-sd-show-all') === '1';
+      sdRenderMatchesList();
+    });
+  });
+}
+
+function sdMatchesListHtml(d) {
+  var all = Array.isArray(d && d.matches) ? d.matches : [];
+  if (!all.length) {
+    var ins = d && d.universe && d.universe.insufficient ? d.universe.insufficient : 0;
     return '<div class="sd-empty" style="margin:8px 9px;padding:14px 10px">No stocks matched all criteria in this evaluation. ' +
       (ins > 0
         ? 'Some symbols could not be fully evaluated — see data gaps below.'
         : 'That is a valid outcome of a mechanical screen, not a data error.') +
       '</div>';
   }
-  var html = '<div class="sd-match-list">';
-  matches.forEach(function(m) {
-    var metaBits = [];
-    if (sc.id === 'volume-surge-delivery') {
-      metaBits.push('technical pass only — delivery confirmation pending manual check');
-    }
-    if (m.sector) metaBits.push(m.sector);
-    if (m.cap) metaBits.push(m.cap);
-    if (m.industry && m.industry !== m.sector) metaBits.push(m.industry);
-    if (m.passCount != null && m.totalCount != null) {
-      metaBits.push(m.passCount + '/' + m.totalCount + ' criteria passed');
-    }
-    if (m.fundamentalFetchedAt) {
-      metaBits.push('Snapshot ' + sdFmtTime(m.fundamentalFetchedAt) + (m.fundamentalStale ? ' (stale)' : ''));
-    }
-    if (m.priceAsOf) metaBits.push('Price as of ' + m.priceAsOf);
-    var crits = (m.criteria || []).map(sdCriterionHtml).join('');
-    var passLabel = m.passCount != null && m.totalCount != null
-      ? m.passCount + '/' + m.totalCount + ' PASS'
-      : 'PASS';
-    html += '<details class="sd-match">' +
-      '<summary>' +
-        '<span class="sd-match-sym">' + escHtml(m.symbol) + '</span>' +
-        '<span class="sd-match-name">' + escHtml(m.name || m.symbol) + '</span>' +
-        '<span class="sd-match-meta">' + escHtml(metaBits.join(' · ')) + '</span>' +
-        '<span class="sd-pill pass">' + escHtml(passLabel) + '</span>' +
-      '</summary>' +
-      '<div class="sd-match-body">' + crits + '</div>' +
-    '</details>';
-  });
-  html += '</div>';
+  var list = sdFilteredMatches(d);
+  if (!list.length) {
+    return '<div class="sd-empty" style="margin:8px 9px;padding:14px 10px">No matches for &quot;' + escHtml(sdState.matchQuery) + '&quot;.</div>';
+  }
+  var total = list.length;
+  var limit = sdState.matchExpanded ? total : Math.min(total, SD_MATCH_LIMIT);
+  var sc = d.scanner || {};
+  var html = list.slice(0, limit).map(function(m) { return sdMatchHtml(m, sc); }).join('');
+  if (total > SD_MATCH_LIMIT) {
+    html += '<div class="sd-match-more">' +
+      (sdState.matchExpanded
+        ? 'Showing all ' + total + ' matches. <button class="sd-btn" data-sd-show-all="0">Show top ' + SD_MATCH_LIMIT + ' only</button>'
+        : 'Showing top ' + SD_MATCH_LIMIT + ' of ' + total + ' matches. <button class="sd-btn" data-sd-show-all="1">Show all ' + total + '</button>') +
+      '</div>';
+  }
   return html;
+}
+
+function sdRenderMatchesList() {
+  var d = sdState.detail;
+  if (!d) return;
+  var count = document.getElementById('sd-match-count');
+  if (count) count.textContent = sdMatchCountText(d);
+  var listEl = document.getElementById('sd-matches-list');
+  if (!listEl) return;
+  listEl.innerHTML = sdMatchesListHtml(d);
+  sdMatchBindList(listEl);
+}
+
+function sdMatchesHtml(d) {
+  return sdMatchesToolbarHtml(d) +
+    '<div id="sd-matches-list" class="sd-match-list">' + sdMatchesListHtml(d) + '</div>';
 }
 
 function sdCoverageHtml(d) {
