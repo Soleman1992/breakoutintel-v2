@@ -122,20 +122,23 @@ describe('swingFramework market regime checks', () => {
     const bench = rising(260, { step: 0.4 });
     bench[259] = bar(259, 205, { o: 203, h: 205.5, l: 202.5, v: 1500 });
     const breadth = {
-      symbols: 100, up4: 12, up4Pct: 12,
-      above20: 60, above20Pct: 60,
-      above50: 55, above50Pct: 55,
+      symbols: 100, up4: 6, up4Pct: 6,
+      above20: 60, above20Pct: 60, eligible20: 90,
+      above50: 55, above50Pct: 55, eligible50: 80,
       newHighs52: 8, newLows52: 2, eligible52: 100,
     };
     const pass = computeRegimeChecks(bench, breadth);
     for (const id of ['index200dma', 'breadthUp4', 'breadthAbove20', 'breadthAbove50', 'newHighsVsLows', 'indexStructure']) {
       assert.equal(checkById(pass, id).status, 'pass', `${id} should pass`);
     }
+    assert.match(checkById(pass, 'breadthUp4').actual, /6 of 100/);
+    assert.match(checkById(pass, 'breadthAbove20').actual, /60 of 90/);
+    assert.match(checkById(pass, 'breadthAbove50').actual, /55 of 80/);
 
     const weakBreadth = {
       symbols: 100, up4: 2, up4Pct: 2,
-      above20: 20, above20Pct: 20,
-      above50: 10, above50Pct: 10,
+      above20: 20, above20Pct: 20, eligible20: 90,
+      above50: 10, above50Pct: 10, eligible50: 80,
       newHighs52: 1, newLows52: 9, eligible52: 100,
     };
     const fail = computeRegimeChecks(bench, weakBreadth);

@@ -98,7 +98,7 @@ const REGIME_CHECK_CATALOG = [
   { id: 'index200dma', label: '200-DMA rule (PTJ)', expected: 'Nifty 500 close > 200-DMA (risk-on)', note: 'Time-series momentum; below the 200-DMA, stand aside.' },
   { id: 'followThroughDay', label: 'Follow-through day (O\'Neil)', expected: 'Rally attempt day 4–7 gains ≥1.5% on higher volume', note: 'An FTD confirms a new uptrend; before it, stay defensive.' },
   { id: 'distributionDays', label: 'Distribution days (O\'Neil)', expected: 'Fewer than 4 lower-high-volume selloff days in 4–5 weeks', note: '4–5 distribution days in 4–5 weeks signals institutional selling; cut exposure.' },
-  { id: 'breadthUp4', label: 'Breadth: stocks up ≥4%', expected: '≥10% of the universe up ≥4% today', note: 'Stockbee-style breadth thrust. Threshold is a practitioner reading, not part of the source rule.' },
+  { id: 'breadthUp4', label: 'Breadth: stocks up ≥4%', expected: '≥5% of the universe up ≥4% today', note: 'Stockbee-style breadth thrust. Threshold is a practitioner reading, not part of the source rule.' },
   { id: 'breadthAbove20', label: 'Breadth: above 20-DMA', expected: '≥50% of the universe above its 20-DMA', note: 'Short-term participation gauge.' },
   { id: 'breadthAbove50', label: 'Breadth: above 50-DMA', expected: '≥50% of the universe above its 50-DMA', note: 'T2108-style intermediate participation gauge.' },
   { id: 'newHighsVsLows', label: 'New 52-week highs vs lows', expected: 'More 52-week highs than lows', note: 'Stockbee breadth: expansion of new highs confirms leadership.' },
@@ -221,13 +221,14 @@ function distributionCheck(bars) {
   );
 }
 
-function breadthCheck(id, breadth, count, pct, expectedPct, label) {
+function breadthCheck(id, breadth, count, pct, expectedPct, label, baseKey) {
   if (!breadth || !breadth.symbols || breadth.symbols < 50) {
     return checkResult(id, 'na', 'Universe breadth needs at least 50 symbols with stored bars');
   }
   const value = breadth[pct];
   if (value == null) return checkResult(id, 'na', 'Breadth base unavailable');
-  return checkResult(id, value >= expectedPct ? 'pass' : 'fail', `${breadth[count]} of ${breadth.symbols} (${value}%) — ${label}`);
+  const base = (baseKey && breadth[baseKey]) || breadth.symbols;
+  return checkResult(id, value >= expectedPct ? 'pass' : 'fail', `${breadth[count]} of ${base} (${value}%) — ${label}`);
 }
 
 function computeRegimeChecks(rawBenchmark, breadth) {
@@ -251,9 +252,9 @@ function computeRegimeChecks(rawBenchmark, breadth) {
 
   checks.push(followThroughCheck(bars));
   checks.push(distributionCheck(bars));
-  checks.push(breadthCheck('breadthUp4', breadth, 'up4', 'up4Pct', 10, 'up ≥4% today'));
-  checks.push(breadthCheck('breadthAbove20', breadth, 'above20', 'above20Pct', 50, 'above 20-DMA'));
-  checks.push(breadthCheck('breadthAbove50', breadth, 'above50', 'above50Pct', 50, 'above 50-DMA'));
+  checks.push(breadthCheck('breadthUp4', breadth, 'up4', 'up4Pct', 5, 'up ≥4% today', 'symbols'));
+  checks.push(breadthCheck('breadthAbove20', breadth, 'above20', 'above20Pct', 50, 'above 20-DMA', 'eligible20'));
+  checks.push(breadthCheck('breadthAbove50', breadth, 'above50', 'above50Pct', 50, 'above 50-DMA', 'eligible50'));
 
   if (breadth && breadth.eligible52 > 0) {
     const pass = breadth.newHighs52 > breadth.newLows52;

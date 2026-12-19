@@ -4855,8 +4855,8 @@ function fwRegimeHtml(fw) {
   };
   addStat('Universe', b.symbols != null ? sdFmtNum(b.symbols) + ' symbols' : null);
   addStat('Up ≥4% today', b.up4Pct != null ? sdFmtNum(b.up4Pct) + '% (' + sdFmtNum(b.up4) + ')' : null);
-  addStat('Above 20-DMA', b.above20Pct != null ? sdFmtNum(b.above20Pct) + '%' : null);
-  addStat('Above 50-DMA', b.above50Pct != null ? sdFmtNum(b.above50Pct) + '%' : null);
+  addStat('Above 20-DMA', b.above20Pct != null ? sdFmtNum(b.above20Pct) + '%' + (b.eligible20 ? ' (' + sdFmtNum(b.above20) + '/' + sdFmtNum(b.eligible20) + ')' : '') : null);
+  addStat('Above 50-DMA', b.above50Pct != null ? sdFmtNum(b.above50Pct) + '%' + (b.eligible50 ? ' (' + sdFmtNum(b.above50) + '/' + sdFmtNum(b.eligible50) + ')' : '') : null);
   addStat('New 52W highs / lows', b.eligible52 ? sdFmtNum(b.newHighs52) + ' / ' + sdFmtNum(b.newLows52) : null);
   addStat('Breadth as of', b.asOf || null);
   return '<div class="fw-panel">' +
