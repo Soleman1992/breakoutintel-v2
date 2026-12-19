@@ -236,6 +236,31 @@ describe('ScannerDirectoryService fundamentals scanners', () => {
     assert.equal(oneil.coverage.benchmarkAvailable, true);
   });
 
+  test('fundamental context is cached across runs, refreshed on force and cleared on invalidation', async () => {
+    const records = new Map([
+      ['TCS', {
+        facts: { rocePct: 25, profitGrowth5Pct: 20, salesGrowth5Pct: 16, debtToEquity: 0.2, marketCapCr: 1000 },
+        fetchedAt: '2026-12-15T20:00:00.000Z', ageHours: 4, stale: false,
+      }],
+    ]);
+    const fundamentals = makeFundamentals(records);
+    const barStore = { async getDailyMany() { return new Map(); } };
+    const svc = new ScannerDirectoryService({
+      db: {}, universe: makeUniverse(), fundamentals, barStore, now: () => NOW,
+    });
+
+    await svc.runScanner('qglp-core');
+    await svc.runScanner('magic-formula');
+    assert.equal(fundamentals.calls.getCachedMany.length, 1);
+
+    await svc.runScanner('qglp-core', { refresh: true });
+    assert.equal(fundamentals.calls.getCachedMany.length, 2);
+
+    svc.invalidateFundamentalCache();
+    await svc.runScanner('qglp-core');
+    assert.equal(fundamentals.calls.getCachedMany.length, 3);
+  });
+
   test('caps insufficient samples at 50 while reporting the full count and 100% gap shares', async () => {
     const universe = Array.from({ length: 60 }, (_, i) => ({
       sym: `S${i}.NS`, name: `Stock ${i}`, sector: 'IT', industry: 'Software', cap: 'Small',

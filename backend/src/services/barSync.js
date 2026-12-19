@@ -24,6 +24,7 @@ class BarSync {
     this.db = db;
     this.market = market;
     this.universeService = opts.universeService || null;
+    this.onRefresh = typeof opts.onRefresh === 'function' ? opts.onRefresh : null;
     this.bars = new BarStore(db);
     this.isRunning = false;
     this.lastRunAt = null;
@@ -142,6 +143,9 @@ class BarSync {
       console.log(`[BarSync] Refreshed ${stats.updated}/${stats.symbols} symbols ` +
         `(${stats.rows} rows, ${stats.empty} empty, ${stats.failed} failed) in ` +
         `${Math.round((stats.durationMs ?? this.lastRun.durationMs) / 1000)}s`);
+      if (this.onRefresh) {
+        try { this.onRefresh(this.lastRun); } catch (e) { console.warn('[BarSync] onRefresh failed:', e.message); }
+      }
       return this.lastRun;
     } catch (e) {
       this.lastRun = { ok: false, error: e.message, ...stats, at: new Date().toISOString() };

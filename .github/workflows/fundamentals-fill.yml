@@ -1,11 +1,8 @@
 name: Fundamentals Fill
 
 on:
-  schedule:
-    # Every 5 min: 4 fresh runners (each own egress IP) claim 8 missing
-    # symbols each and fetch Screener.in + Yahoo directly, then ingest the
-    # parsed snapshots into the app. Render's own IP stays under its quota.
-    - cron: '*/5 * * * *'
+  # No schedule: the app dispatches this workflow only when symbols are
+  # missing/stale, so Render and Neon stay idle once the cache is complete.
   workflow_dispatch:
     inputs:
       count:

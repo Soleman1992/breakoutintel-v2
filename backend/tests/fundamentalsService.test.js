@@ -493,8 +493,23 @@ describe('FundamentalsService fetchAndStore and syncSymbols', () => {
     assert.equal(svc.isSyncing, false);
     assert.deepEqual(svc.syncStatus(), { isSyncing: false, throttleMs: 1000, ttlHours: 168, lastSync: res });
     assert.equal(db.calls.length, 1);
-    assert.match(db.calls[0].sql, /SELECT symbol, fetched_at/);
-    assert.deepEqual(db.calls[0].params, [['TCS', 'INFY', 'WIPRO']]);
+    assert.match(db.calls[0].sql, /SELECT symbol\s+FROM stock_fundamentals/);
+    assert.match(db.calls[0].sql, /fetched_at >= \$2::timestamptz/);
+    assert.deepEqual(db.calls[0].params, [['TCS', 'INFY', 'WIPRO'], new Date(NOW - 168 * 3600000).toISOString()]);
+  });
+
+  test('freshness probe asks Postgres for fresh symbols only and ignores rows outside the TTL', async () => {
+    const db = fakeDb(async () => ({
+      rows: [
+        { symbol: 'TCS' },
+        { symbol: 'OLD', fetched_at: new Date(NOW - 200 * 3600000).toISOString() },
+      ],
+    }));
+    const svc = new FundamentalsService(db, { now: () => NOW });
+    const fresh = await svc._freshSymbolSet(['TCS', 'OLD', 'MISSING']);
+    assert.deepEqual([...fresh], ['TCS']);
+    assert.match(db.calls[0].sql, /fetched_at IS NOT NULL/);
+    assert.deepEqual(db.calls[0].params[0], ['TCS', 'OLD', 'MISSING']);
   });
 
   test('Force ignores freshness and throttle waits with injected sleep', async () => {

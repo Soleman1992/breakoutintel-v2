@@ -202,11 +202,28 @@ class ScannerDirectoryService {
     this.universeService = opts.universeService || null;
     this.universe = Array.isArray(opts.universe) ? opts.universe : UNIVERSE;
     this.now = opts.now || (() => Date.now());
-    this.technicalCacheTtlMs = opts.technicalCacheTtlMs ?? envInt('SCANNER_DIRECTORY_TECH_TTL_MS', 5 * 60 * 1000, 0, 24 * 3600 * 1000);
+    this.technicalCacheTtlMs = opts.technicalCacheTtlMs ?? envInt('SCANNER_DIRECTORY_TECH_TTL_MS', 30 * 60 * 1000, 0, 24 * 3600 * 1000);
+    this.fundamentalCacheTtlMs = opts.fundamentalCacheTtlMs ?? envInt('SCANNER_DIRECTORY_FUND_TTL_MS', 30 * 60 * 1000, 0, 24 * 3600 * 1000);
     this.benchmarkCacheTtlMs = opts.benchmarkCacheTtlMs ?? envInt('SCANNER_DIRECTORY_BENCHMARK_TTL_MS', 15 * 60 * 1000, 0, 24 * 3600 * 1000);
     this._technicalCache = null;
+    this._fundamentalCache = null;
     this._benchmarkCache = null;
     this._priceCache = null;
+  }
+
+  invalidateTechnicalCache() {
+    this._technicalCache = null;
+    this._priceCache = null;
+    this._benchmarkCache = null;
+  }
+
+  invalidateFundamentalCache() {
+    this._fundamentalCache = null;
+  }
+
+  invalidateCaches() {
+    this.invalidateTechnicalCache();
+    this.invalidateFundamentalCache();
   }
 
   definitions() {
@@ -262,7 +279,14 @@ class ScannerDirectoryService {
     });
   }
 
-  async _loadFundamentalContext(entries = this.universe) {
+  async _loadFundamentalContext(entries = this.universe, universeVersion = null, opts = {}) {
+    const force = opts.refresh === true || opts.refreshFundamentals === true;
+    const now = this.now();
+    const cacheVersion = universeVersion || `n:${entries.length}`;
+    if (!force && this._fundamentalCache && this._fundamentalCache.version === cacheVersion && now - this._fundamentalCache.at < this.fundamentalCacheTtlMs) {
+      return this._fundamentalCache.context;
+    }
+
     const factsBySymbol = new Map();
     const meta = new Map();
     let records = new Map();
@@ -284,13 +308,15 @@ class ScannerDirectoryService {
     const ttlMs = typeof this.fundamentals?.ttlMs === 'function'
       ? this.fundamentals.ttlMs()
       : (this.fundamentals?.ttlHours || 168) * 3600 * 1000;
-    return {
+    const context = {
       factsBySymbol,
       meta,
       recordsCount: records.size,
       ttlMs,
       databaseConfigured: !!this.db,
     };
+    this._fundamentalCache = { at: now, version: cacheVersion, context };
+    return context;
   }
 
   async _getBenchmarkBars(force = false) {
@@ -626,7 +652,7 @@ class ScannerDirectoryService {
     const contexts = { fundamental: null, technical: null };
     
     if (def.category === 'fundamental') {
-      contexts.fundamental = await this._loadFundamentalContext(entries);
+      contexts.fundamental = await this._loadFundamentalContext(entries, u.version, opts);
       entries = this._mergeEntries(entries, contexts.fundamental);
       contexts.prices = await this._loadPriceContext(entries, u.version, opts);
     } else {
@@ -641,7 +667,7 @@ class ScannerDirectoryService {
     const entries = u.entries;
     
     const [fundamental, technical] = await Promise.all([
-      this._loadFundamentalContext(entries),
+      this._loadFundamentalContext(entries, u.version, opts),
       this._loadTechnicalContext(entries, u.version, opts),
     ]);
     

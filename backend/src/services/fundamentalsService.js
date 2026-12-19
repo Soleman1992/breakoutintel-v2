@@ -155,17 +155,26 @@ class FundamentalsService {
   async _freshSymbolSet(symbols) {
     const fresh = new Set();
     if (!this.db || !Array.isArray(symbols) || !symbols.length) return fresh;
+    const cleaned = [...new Set(symbols.map(cleanSymbol).filter(Boolean))];
+    if (!cleaned.length) return fresh;
+    const cutoff = this.now() - this.ttlMs();
     try {
       const { rows } = await this.db.query(
-        `SELECT symbol, fetched_at
+        `SELECT symbol
            FROM stock_fundamentals
-          WHERE symbol = ANY($1::text[])`,
-        [[...new Set(symbols.map(cleanSymbol).filter(Boolean))]]
+          WHERE symbol = ANY($1::text[])
+            AND fetched_at IS NOT NULL
+            AND fetched_at >= $2::timestamptz`,
+        [cleaned, new Date(cutoff).toISOString()]
       );
-      const cutoff = this.now() - this.ttlMs();
       for (const row of rows) {
-        const ms = toMs(row.fetched_at);
-        if (ms != null && ms >= cutoff) fresh.add(row.symbol);
+        // Rows are filtered by the SQL cutoff; honour a fetched_at supplied by
+        // test fakes/legacy callers when present.
+        if (row.fetched_at != null) {
+          const ms = toMs(row.fetched_at);
+          if (ms == null || ms < cutoff) continue;
+        }
+        fresh.add(row.symbol);
       }
     } catch (e) {
       console.warn('[Fundamentals] freshness probe failed:', e.message);

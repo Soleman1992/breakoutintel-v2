@@ -1282,7 +1282,14 @@ async function start() {
     if (db && market?.barStore?.isEnabled()) {
       try {
         const BarSync = require('./services/barSync');
-        barSync = new BarSync(db, market, { universeService });
+        barSync = new BarSync(db, market, {
+          universeService,
+          onRefresh: () => {
+            if (scannerDirectory && typeof scannerDirectory.invalidateTechnicalCache === 'function') {
+              scannerDirectory.invalidateTechnicalCache();
+            }
+          },
+        });
         if (process.env.BAR_SYNC_ENABLED !== 'false') {
           barSync.startScheduler();
         } else {
@@ -1333,6 +1340,7 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
       
       const BATCH_SIZE = 25; // Screener.in recommended batch limit
       const BATCH_PAUSE_MS = 60 * 1000; // short pause between batches
+      const IDLE_PAUSE_MS = Math.min(Math.max(parseInt(process.env.FUNDAMENTALS_IDLE_PAUSE_MS || String(2 * 60 * 60 * 1000), 10) || 2 * 60 * 60 * 1000, 60 * 1000), 24 * 60 * 60 * 1000);
       const FULL_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours between full cycles
       
       const RATE_LIMIT_BACKOFF_MS = 2 * 60 * 1000;  // first cooldown after a 429
@@ -1351,11 +1359,16 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
             return !(exp && exp > nowMs);
           });
           const r = await fundamentals.syncSymbols(pending, { limit: BATCH_SIZE });
-          console.log('[Fundamentals] Sync batch', batchNo, JSON.stringify({
-            attempted: r.attempted, stored: r.stored, failed: r.failed,
-            skippedFresh: r.skippedFresh, deferred: r.deferred,
-            rateLimited: r.rateLimited, durationMs: r.durationMs,
-          }));
+          if (r.stored > 0 && scannerDirectory && typeof scannerDirectory.invalidateFundamentalCache === 'function') {
+            scannerDirectory.invalidateFundamentalCache();
+          }
+          if (r.attempted > 0 || r.rateLimited) {
+            console.log('[Fundamentals] Sync batch', batchNo, JSON.stringify({
+              attempted: r.attempted, stored: r.stored, failed: r.failed,
+              skippedFresh: r.skippedFresh, deferred: r.deferred,
+              rateLimited: r.rateLimited, durationMs: r.durationMs,
+            }));
+          }
           if (r.rateLimited) {
             rateLimitStreak++;
             console.warn('[Fundamentals] Screener rate-limited the batch (streak ' + rateLimitStreak + '); backing off before next attempt');
@@ -1371,8 +1384,8 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
       
       // Chain batches continuously: as soon as one finishes, pause briefly then
       // take the next slice of missing/stale symbols. Once everything is fresh
-      // syncSymbols skips everything cheaply and the loop just idles until the
-      // 168h TTL makes symbols stale again.
+      // syncSymbols skips everything and the loop backs off to an idle sleep so
+      // the free-tier Postgres can scale to zero between checks.
       // On a Screener 429, back off exponentially (2, 4, 8, 16, 30 min cap) so
       // repeated failed probes don't extend the upstream penalty.
       while (true) {
@@ -1382,6 +1395,8 @@ if (process.env.FUNDAMENTALS_SYNC_DISABLED !== 'true' && fundamentals && univers
           const exp = Math.min(Math.max(rateLimitStreak - 1, 0), 4);
           pauseMs = Math.min(RATE_LIMIT_BACKOFF_MS * Math.pow(2, exp), RATE_LIMIT_BACKOFF_MAX_MS);
           console.warn('[Fundamentals] Rate-limit backoff: waiting ' + Math.round(pauseMs / 1000) + 's');
+        } else if (r && !r.busy && r.attempted === 0) {
+          pauseMs = IDLE_PAUSE_MS;
         }
         await new Promise(res => setTimeout(res, pauseMs));
       }
@@ -1420,11 +1435,12 @@ if (process.env.GH_DISPATCH_DISABLED !== 'true' && process.env.GH_DISPATCH_TOKEN
       const ghRepo = process.env.GH_DISPATCH_REPO || 'Soleman1992/breakoutintel-v2';
       const ghWorkflow = process.env.GH_DISPATCH_WORKFLOW || 'fundamentals-fill.yml';
       const intervalMs = Math.min(Math.max(parseInt(process.env.GH_DISPATCH_INTERVAL_MS || '240000', 10) || 240000, 60000), 3600000);
+      const idleIntervalMs = Math.min(Math.max(parseInt(process.env.GH_DISPATCH_IDLE_INTERVAL_MS || String(2 * 60 * 60 * 1000), 10) || 2 * 60 * 60 * 1000, 60000), 24 * 3600 * 1000);
       const maxCount = Math.min(Math.max(parseInt(process.env.GH_DISPATCH_MAX_COUNT || '25', 10) || 25, 1), 25);
       const shards = 8;
       const dispatchUrl = `https://api.github.com/repos/${ghRepo}/actions/workflows/${encodeURIComponent(ghWorkflow)}/dispatches`;
       ghDispatchState.enabled = true;
-      console.log('[GH Dispatch] Enabled for', ghWorkflow, 'every', Math.round(intervalMs / 1000) + 's');
+      console.log('[GH Dispatch] Enabled for', ghWorkflow, 'every', Math.round(intervalMs / 1000) + 's (idle ' + Math.round(idleIntervalMs / 1000) + 's)');
 
       const tick = async () => {
         try {
@@ -1433,6 +1449,7 @@ if (process.env.GH_DISPATCH_DISABLED !== 'true' && process.env.GH_DISPATCH_TOKEN
           if (!symbols.length) return;
           const stats = await fundamentals.cacheStats(symbols);
           if (stats.available === false) {
+            ghDispatchState.missing = null;
             ghDispatchState.lastSkipReason = 'cacheStats unavailable: ' + (stats.error || 'unknown');
             return;
           }
@@ -1475,7 +1492,8 @@ if (process.env.GH_DISPATCH_DISABLED !== 'true' && process.env.GH_DISPATCH_TOKEN
 
       while (true) {
         await tick();
-        await new Promise(res => setTimeout(res, intervalMs));
+        const pauseMs = ghDispatchState.missing === 0 ? idleIntervalMs : intervalMs;
+        await new Promise(res => setTimeout(res, pauseMs));
       }
     } catch (e) {
       console.warn('[GH Dispatch] Initialization error:', e.message);
@@ -1979,6 +1997,9 @@ if (process.env.GH_DISPATCH_DISABLED !== 'true' && process.env.GH_DISPATCH_TOKEN
         return res.status(400).json({ ok: false, error: 'snapshot has no recognizable fundamentals fields' });
       }
       const saved = await fundamentals.saveSnapshot(symbol, snapshot);
+      if (saved && scannerDirectory && typeof scannerDirectory.invalidateFundamentalCache === 'function') {
+        scannerDirectory.invalidateFundamentalCache();
+      }
       res.json({ ok: true, symbol, saved });
     } catch (e) {
       res.status(500).json({ ok: false, error: e.message });
