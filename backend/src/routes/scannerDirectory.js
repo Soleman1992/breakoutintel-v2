@@ -58,9 +58,9 @@ router.get('/:id/export', async (req, res) => {
     const id = req.params.id;
     const def = scannerDirectory.getDefinition(id);
     if (!def) return res.status(404).json({ok:false,error:'unknown scanner'});
-    const scanner = await scannerDirectory.runScanner(id, { refresh: false });
+    const result = await scannerDirectory.runScanner(id, { refresh: false });
     const {scanner, universe, matches, excluded, dataGaps, insufficientSamples,
-           coverage, framework, disclaimer} = scanner;
+           coverage, framework, disclaimer} = result;
     const format = (req.query.format||'csv').toLowerCase();
     const rows = [];
     matches.forEach(m => {
