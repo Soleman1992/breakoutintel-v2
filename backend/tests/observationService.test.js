@@ -269,6 +269,33 @@ describe('ObservationService add', () => {
     assert.equal(out.item.sector, 'Banking');
   });
 
+  test('upgrades a symbol-only universe name from cached fundamentals metadata', async () => {
+    const bars = { TCS: [bar('2026-12-17', 100), bar('2026-12-18', 102)] };
+    const fundamentals = {
+      async getCachedMany(symbols) {
+        const m = new Map();
+        if (symbols.includes('TCS')) m.set('TCS', { symbol: 'TCS', raw: {} });
+        return m;
+      },
+      factsFromRow() {
+        return {
+          facts: { currentPrice: 102 },
+          fetchedAt: '2026-12-18T18:00:00.000Z',
+          name: 'Tata Consultancy Services Limited',
+          yahoo: { sector: 'Technology', industry: 'Information Technology Services' },
+        };
+      },
+    };
+    const { svc } = service({
+      barStore: fakeBarStore(bars),
+      fundamentals,
+      universeService: universeService([{ sym: 'TCS', name: 'TCS', sector: 'IT' }]),
+    });
+    const out = await svc.add({ symbol: 'TCS' });
+    assert.equal(out.item.name, 'Tata Consultancy Services Limited');
+    assert.equal(out.item.sector, 'IT');
+  });
+
   test('NO_PRICE when bars, live fetch and fundamentals are all empty', async () => {
     const barStore = fakeBarStore({});
     const market = { async _fetchYahooOHLCV() { return []; } };

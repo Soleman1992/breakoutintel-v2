@@ -267,7 +267,8 @@ class ObservationService {
       if (entry.name) out.name = cleanText(entry.name, 200);
       if (entry.sector) out.sector = cleanText(entry.sector, 120);
     }
-    if ((!out.name || !out.sector) && this.fundamentals && typeof this.fundamentals.getCachedMany === 'function') {
+    const needsName = !out.name || out.name === symbol;
+    if ((needsName || !out.sector) && this.fundamentals && typeof this.fundamentals.getCachedMany === 'function') {
       try {
         const map = await this.fundamentals.getCachedMany([symbol]);
         const row = map && map.get(symbol);
@@ -275,7 +276,7 @@ class ObservationService {
           ? this.fundamentals.factsFromRow(row)
           : null;
         if (built) {
-          if (!out.name && built.name) out.name = cleanText(built.name, 200);
+          if (needsName && built.name) out.name = cleanText(built.name, 200);
           if (!out.sector && built.yahoo) {
             const norm = normalizeYahooSector(built.yahoo);
             out.sector = cleanText(norm.sector || norm.industry, 120);
