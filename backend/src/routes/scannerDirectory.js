@@ -51,8 +51,46 @@ module.exports = function scannerDirectoryRoutes(scannerDirectory) {
     }
   };
 
-  router.get('/:id', runOne);
-  router.get('/:id/results', runOne);
+router.get('/:id', runOne);
+router.get('/:id/results', runOne);
+router.get('/:id/export', async (req, res) => {
+  try {
+    const id = req.params.id;
+    const def = scannerDirectory.getDefinition(id);
+    if (!def) return res.status(404).json({ok:false,error:'unknown scanner'});
+    const scanner = await scannerDirectory.runScanner(id, { refresh: false });
+    const {scanner, universe, matches, excluded, dataGaps, insufficientSamples,
+           coverage, framework, disclaimer} = scanner;
+    const format = (req.query.format||'csv').toLowerCase();
+    const rows = [];
+    matches.forEach(m => {
+      const info = {
+        symbol: m.symbol,
+        yahooSymbol: m.yahooSymbol,
+        name: m.name,
+        sector: m.sector,
+        industry: m.industry,
+        passCount: m.passCount,
+        totalCount: m.totalCount,
+        criteria: m.criteria.map(c=>({key:c.key,status:c.status,actual:c.actual}))
+      };
+      rows.push(info);
+    });
+    if (format==='json') {
+      res.json({ok:true, scanner:id, exportedAt:new Date().toISOString(), rows});
+    } else {
+      const header = 'symbol,yahooSymbol,name,sector,industry,passCount,totalCount';
+      const csvLines = [header];
+      rows.forEach(r=>csvLines.push(
+        `${r.symbol},${r.yahooSymbol},${r.name},${r.sector||''},${r.industry||''},${r.passCount},${r.totalCount}`
+      ));
+      res.type('text/csv').send(csvLines.join('\n'));
+    }
+  } catch (e) {
+    console.error('/export error',e);
+    res.status(500).json({ok:false,error:e.message});
+  }
+});
 
   return router;
 };
