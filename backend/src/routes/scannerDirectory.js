@@ -2,7 +2,7 @@
  * Scanner Directory routes — public read-only research endpoints.
  *
  * GET /scanner-directory              directory metadata + cache/bar coverage
- * GET /scanner-directory/summary      matched/insufficient counts for all 28
+ * GET /scanner-directory/summary      matched/insufficient counts for all 29
  * GET /scanner-directory/:id          full result for one scanner
  * GET /scanner-directory/:id/results  alias of :id
  *

@@ -14,6 +14,7 @@
 const {
   normalizeBars,
   sma,
+  cupHandleSetup,
   computeSwingFacts,
 } = require('./swingIndicators');
 
@@ -344,47 +345,15 @@ function highTightFlagResult(bars, facts) {
 function cupHandleResult(bars, facts) {
   const n = bars.length;
   if (n < 70) return checkResult('cupHandle', 'na', `Needs ~70 daily bars (has ${n})`);
-  const start = Math.max(0, n - 325);
-  let cupHigh = -Infinity;
-  let cupHighIdx = -1;
-  for (let i = start; i < n - 10; i++) {
-    if (bars[i].h > cupHigh) {
-      cupHigh = bars[i].h;
-      cupHighIdx = i;
-    }
-  }
-  if (cupHighIdx < 0) return checkResult('cupHandle', 'na', 'Cup high not available');
-  let cupLow = Infinity;
-  let cupLowIdx = -1;
-  for (let i = cupHighIdx + 1; i < n; i++) {
-    if (bars[i].l < cupLow) {
-      cupLow = bars[i].l;
-      cupLowIdx = i;
-    }
-  }
-  if (cupLowIdx < 0 || cupHigh <= 0) return checkResult('cupHandle', 'na', 'Cup low not available');
-  const depthPct = ((cupHigh - cupLow) / cupHigh) * 100;
-  const declineSessions = cupLowIdx - cupHighIdx;
-  const last = bars[n - 1];
-  const recoveryPct = cupHigh > cupLow ? ((last.c - cupLow) / (cupHigh - cupLow)) * 100 : null;
-  const within10 = last.c >= 0.9 * cupHigh;
-  const handleLen = Math.min(10, n - cupLowIdx - 1);
-  let handleHigh = -Infinity;
-  let handleLow = Infinity;
-  for (let i = n - handleLen; i < n; i++) {
-    handleHigh = Math.max(handleHigh, bars[i].h);
-    handleLow = Math.min(handleLow, bars[i].l);
-  }
-  const handleDepthPct = handleHigh > 0 ? ((handleHigh - handleLow) / handleHigh) * 100 : null;
-  const volRatio = num(facts && facts.volumeRatio20);
-  const breakout = last.c > handleHigh && volRatio != null && volRatio >= 1.4;
-  const pass =
-    depthPct >= 12 && depthPct <= 35 &&
-    declineSessions >= 35 &&
-    within10 && recoveryPct != null && recoveryPct >= 60 &&
-    handleLen >= 5 && handleHigh < cupHigh && handleDepthPct != null && handleDepthPct <= 10;
-  const actual = `cup depth ${pct1(depthPct)} over ${declineSessions} sessions; recovery ${pct1(recoveryPct)} of the cup; handle depth ${pct1(handleDepthPct)} over ${handleLen} sessions${breakout ? '; handle breakout on ≥1.4× volume' : ''}`;
-  return checkResult('cupHandle', pass ? 'pass' : 'fail', actual);
+  const cup = cupHandleSetup(bars, facts && facts.volumeRatio20);
+  if (!cup) return checkResult('cupHandle', 'na', 'Cup high or low not available');
+  const parts = [
+    `cup depth ${pct1(cup.cupDepthPct)} over ${cup.cupDeclineSessions} sessions`,
+    `recovery ${pct1(cup.cupRecoveryPct)} of the cup`,
+    `handle depth ${pct1(cup.handleDepthPct)} over ${cup.handleLength} sessions`,
+  ];
+  if (cup.breakout) parts.push('handle breakout above prior handle high on ≥1.4× volume');
+  return checkResult('cupHandle', cup.pass ? 'pass' : 'fail', parts.join('; '));
 }
 
 function computeStockChecks(rawBars, rawFacts, opts = {}) {

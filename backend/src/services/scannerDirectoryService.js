@@ -1,5 +1,5 @@
 /**
- * scannerDirectoryService.js — loads facts and evaluates the 28 scanners.
+ * scannerDirectoryService.js — loads facts and evaluates the 29 scanners.
  *
  * Fundamentals scanner reads come from the cached fundamentals table only
  * (no upstream network calls in a request). Swing scanners read stored daily
@@ -141,6 +141,9 @@ const SWING_METRIC_KEYS = [
   ['atr14', 'atr14'],
   ['atr14ChangePct', 'atr14ChangePct'],
   ['rsi2', 'rsi2'],
+  ['cupDepthPct', 'cupDepthPct'],
+  ['cupRecoveryPct', 'cupRecoveryPct'],
+  ['handleDepthPct', 'handleDepthPct'],
   ['barsCount', 'barsCount'],
 ];
 

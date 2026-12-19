@@ -177,6 +177,94 @@ function aggregateWeekly(bars) {
 }
 
 /**
+ * Mechanical cup-with-handle reading from normalized daily bars.
+ *
+ * Cup high = highest high before the last 10 sessions (up to ~325 back).
+ * Cup low  = lowest low after the cup high.
+ * Handle   = the last 5–10 sessions after the cup low (today included).
+ * Breakout = close above the prior handle high (excluding today) on
+ *            volume >= 1.4x the prior 20-session average.
+ *
+ * Returns null when there are fewer than 70 bars or no usable cup high/low.
+ */
+function cupHandleSetup(bars, volumeRatio20) {
+  const n = Array.isArray(bars) ? bars.length : 0;
+  if (n < 70) return null;
+  const start = Math.max(0, n - 325);
+  let cupHigh = -Infinity;
+  let cupHighIdx = -1;
+  for (let i = start; i < n - 10; i++) {
+    if (bars[i].h > cupHigh) {
+      cupHigh = bars[i].h;
+      cupHighIdx = i;
+    }
+  }
+  if (cupHighIdx < 0 || !(cupHigh > 0)) return null;
+  let cupLow = Infinity;
+  let cupLowIdx = -1;
+  for (let i = cupHighIdx + 1; i < n; i++) {
+    if (bars[i].l < cupLow) {
+      cupLow = bars[i].l;
+      cupLowIdx = i;
+    }
+  }
+  if (cupLowIdx < 0) return null;
+
+  const last = bars[n - 1];
+  const handleLength = Math.min(10, Math.max(0, n - cupLowIdx - 1));
+  let handleHigh = null;
+  let handleLow = null;
+  if (handleLength >= 1) {
+    handleHigh = -Infinity;
+    handleLow = Infinity;
+    for (let i = n - handleLength; i < n; i++) {
+      if (bars[i].h > handleHigh) handleHigh = bars[i].h;
+      if (bars[i].l < handleLow) handleLow = bars[i].l;
+    }
+  }
+  const priorHandleLength = Math.min(handleLength - 1, n - cupLowIdx - 2);
+  let priorHandleHigh = null;
+  if (priorHandleLength >= 1) {
+    priorHandleHigh = -Infinity;
+    for (let i = n - 1 - priorHandleLength; i < n - 1; i++) {
+      if (bars[i].h > priorHandleHigh) priorHandleHigh = bars[i].h;
+    }
+  }
+
+  const depthPct = ((cupHigh - cupLow) / cupHigh) * 100;
+  const declineSessions = cupLowIdx - cupHighIdx;
+  const recoveryPct = cupHigh > cupLow ? ((last.c - cupLow) / (cupHigh - cupLow)) * 100 : null;
+  const handleDepthPct = handleHigh != null && handleHigh > 0 ? ((handleHigh - handleLow) / handleHigh) * 100 : null;
+  const within10Pct = last.c >= 0.9 * cupHigh;
+  const volRatio = num(volumeRatio20);
+  const breakout = priorHandleHigh != null && last.c > priorHandleHigh && volRatio != null && volRatio >= 1.4;
+  const pass =
+    depthPct >= 12 && depthPct <= 35 &&
+    declineSessions >= 35 &&
+    within10Pct && recoveryPct != null && recoveryPct >= 60 &&
+    handleLength >= 5 && handleHigh != null && handleHigh < cupHigh &&
+    handleDepthPct != null && handleDepthPct <= 10;
+
+  return {
+    pass,
+    cupHigh,
+    cupHighIdx,
+    cupLow,
+    cupLowIdx,
+    cupDepthPct: depthPct,
+    cupDeclineSessions: declineSessions,
+    cupRecoveryPct: recoveryPct,
+    within10Pct,
+    handleLength,
+    handleHigh,
+    handleLow,
+    handleDepthPct,
+    priorHandleHigh,
+    breakout,
+  };
+}
+
+/**
  * Compute all swing facts used by the scanner definitions.
  * @param {Array} rawBars stock daily bars (at least ~300 recommended)
  * @param {Array} rawBenchmark benchmark daily bars (optional)
@@ -214,6 +302,17 @@ function computeSwingFacts(rawBars, rawBenchmark) {
     atr14Prev20: null,
     atr14ChangePct: null,
     rsi2: null,
+
+    cupHigh: null,
+    cupLow: null,
+    cupDepthPct: null,
+    cupDeclineSessions: null,
+    cupRecoveryPct: null,
+    handleLength: null,
+    handleHigh: null,
+    handleLow: null,
+    handleDepthPct: null,
+    cupBreakout: null,
 
     weeklyBarsCount: 0,
     weeklyClose: null,
@@ -266,6 +365,20 @@ function computeSwingFacts(rawBars, rawBenchmark) {
   const rsi = rsiWilderSeries(closes, 2);
   facts.rsi2 = rsi[n - 1];
 
+  const cup = cupHandleSetup(bars, facts.volumeRatio20);
+  if (cup) {
+    facts.cupHigh = cup.cupHigh;
+    facts.cupLow = cup.cupLow;
+    facts.cupDepthPct = cup.cupDepthPct;
+    facts.cupDeclineSessions = cup.cupDeclineSessions;
+    facts.cupRecoveryPct = cup.cupRecoveryPct;
+    facts.handleLength = cup.handleLength;
+    facts.handleHigh = cup.handleHigh;
+    facts.handleLow = cup.handleLow;
+    facts.handleDepthPct = cup.handleDepthPct;
+    facts.cupBreakout = cup.breakout;
+  }
+
   const weekly = aggregateWeekly(bars);
   const wc = weekly.map(w => w.c);
   const wn = weekly.length;
@@ -302,5 +415,6 @@ module.exports = {
   avgVolumePrev,
   highestHighPrior,
   aggregateWeekly,
+  cupHandleSetup,
   computeSwingFacts,
 };

@@ -22,7 +22,7 @@ const FUNDAMENTAL_IDS = [
 const SWING_IDS = [
   'minervini-trend-template', 'oneil-breakout', 'darvas-box-breakout',
   'weinstein-stage2-entry', 'vcp-contraction', 'rsi2-pullback',
-  'relative-strength-leaders', 'volume-surge-delivery',
+  'relative-strength-leaders', 'volume-surge-delivery', 'cup-handle',
 ];
 
 function def(criteria) {
@@ -112,13 +112,13 @@ describe('scannerEvaluator tri-state contract', () => {
 });
 
 describe('scannerDirectory definitions', () => {
-  test('28 scanners: 20 fundamental and 8 swing, with expected IDs and sequential codes', () => {
-    assert.equal(DEFINITIONS.length, 28);
+  test('29 scanners: 20 fundamental and 9 swing, with expected IDs and sequential codes', () => {
+    assert.equal(DEFINITIONS.length, 29);
     assert.deepEqual(DEFINITIONS.filter(d => d.category === 'fundamental').map(d => d.id), FUNDAMENTAL_IDS);
     assert.deepEqual(DEFINITIONS.filter(d => d.category === 'swing').map(d => d.id), SWING_IDS);
     assert.deepEqual(DEFINITIONS.filter(d => d.category === 'fundamental').map(d => d.code), Array.from({ length: 20 }, (_, i) => `L${i + 1}`));
-    assert.deepEqual(DEFINITIONS.filter(d => d.category === 'swing').map(d => d.code), Array.from({ length: 8 }, (_, i) => `S${i + 1}`));
-    assert.equal(Object.keys(DEFINITIONS_BY_ID).length, 28);
+    assert.deepEqual(DEFINITIONS.filter(d => d.category === 'swing').map(d => d.code), Array.from({ length: 9 }, (_, i) => `S${i + 1}`));
+    assert.equal(Object.keys(DEFINITIONS_BY_ID).length, 29);
     for (const d of DEFINITIONS) assert.equal(DEFINITIONS_BY_ID[d.id], d);
   });
 
@@ -145,7 +145,7 @@ describe('scannerDirectory definitions', () => {
     assert.match(DATA_DISCLAIMER, /not investment advice/i);
   });
 
-  test('empty facts produce insufficient_data for all 28 scanners, never a false match or failure', () => {
+  test('empty facts produce insufficient_data for all 29 scanners, never a false match or failure', () => {
     for (const d of DEFINITIONS) {
       const ev = evaluateDefinition(d, {});
       assert.equal(ev.status, 'insufficient_data', d.id);
@@ -188,6 +188,20 @@ describe('scannerDirectory definitions', () => {
     assert.equal(d.criteria.some(c => /delivery/i.test(c.key)), false);
     assert.match(d.caveat, /pending manual check/i);
     assert.match(d.manualChecks.join(' '), /Delivery confirmation pending manual check/);
+  });
+
+  test('cup-handle exposes seven explicit pattern checks and a manual breakout trigger', () => {
+    const d = DEFINITIONS_BY_ID['cup-handle'];
+    assert.equal(d.code, 'S9');
+    assert.equal(d.category, 'swing');
+    assert.deepEqual(d.criteria.map(c => c.key), [
+      'cupDepth12to35', 'cupLengthAtLeast7Weeks', 'recoveryAbove60Pct',
+      'within10PctCupHigh', 'handleLength5to10', 'handleDepthAtMost10Pct',
+      'handleBelowCupHigh',
+    ]);
+    assert.match(d.caveat, /not required for a match/i);
+    assert.match(d.caveat, /confirmed manually/i);
+    assert.match(d.manualChecks.join(' '), /handle high/i);
   });
 
   test('bank-format and unavailable-history caveats stay attached to affected scanners', () => {

@@ -4143,7 +4143,7 @@ async function loadSignalPerformance() {
   }
 }
 
-// ─── SCANNERS DIRECTORY (28 screens) ─────────────────────────────────────────
+// ─── SCANNERS DIRECTORY (29 screens) ─────────────────────────────────────────
 
 var SD_DEFAULT_DISCLAIMER = 'Research and educational tool only — not investment advice. Scanner matches are mechanical screens on cached public data and can be incomplete, delayed, or wrong; verify against primary filings before acting.';
 
@@ -4321,7 +4321,7 @@ function sdUpdateBanner() {
     parts.push('<span style="color:var(--dn)">Directory API error: ' + escHtml(sdState.dirError) + '</span>');
   }
   if (sdState.summaryLoading) {
-    parts.push('Computing match counts for all 28 scanners…');
+    parts.push('Computing match counts for all 29 scanners…');
   } else if (sdState.summaryErr) {
     parts.push('<span style="color:var(--warn)">Summary counts unavailable: ' + escHtml(sdState.summaryErr) + '</span>');
   }
@@ -4441,9 +4441,9 @@ function sdRenderList() {
   var nAll = document.getElementById('sd-n-all');
   var nFund = document.getElementById('sd-n-fund');
   var nSwing = document.getElementById('sd-n-swing');
-  if (nAll) nAll.textContent = String(defs.length || 28);
+  if (nAll) nAll.textContent = String(defs.length || 29);
   if (nFund) nFund.textContent = String(defs.length ? counts.fundamental : 20);
-  if (nSwing) nSwing.textContent = String(defs.length ? counts.swing : 8);
+  if (nSwing) nSwing.textContent = String(defs.length ? counts.swing : 9);
 
   var tabs = document.querySelectorAll('#sd-tabs .sd-tab');
   tabs.forEach(function(t) {
@@ -4938,6 +4938,11 @@ function sdMatchHtml(m, sc, fw) {
   }
   var extraBits = [];
   if (isSwing) {
+    if (sc.id === 'cup-handle') {
+      if (typeof mt.cupDepthPct === 'number') extraBits.push('Cup ' + sdFmtNum(mt.cupDepthPct) + '%');
+      if (typeof mt.cupRecoveryPct === 'number') extraBits.push('Recovery ' + sdFmtNum(mt.cupRecoveryPct) + '%');
+      if (typeof mt.handleDepthPct === 'number') extraBits.push('Handle ' + sdFmtNum(mt.handleDepthPct) + '%');
+    }
     if (typeof mt.sma50 === 'number') extraBits.push('50-DMA ' + sdFmtNum(mt.sma50));
     if (typeof mt.sma200 === 'number') extraBits.push('200-DMA ' + sdFmtNum(mt.sma200));
     if (typeof mt.relativeStrength6MPct === 'number') extraBits.push('RS 6M ' + sdFmtSignedPct(mt.relativeStrength6MPct));

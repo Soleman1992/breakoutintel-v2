@@ -365,3 +365,75 @@ describe('computeSwingFacts — insufficient inputs and missing benchmark', () =
     assert.ok(ev.failCount > 0);
   });
 });
+
+function cupHandleBars(opts = {}) {
+  const out = [];
+  const push = (c, h, l, v = 1000) => {
+    const i = out.length;
+    out.push({ t: START + i * DAY, o: c, h, l, c, v });
+  };
+  for (let i = 0; i < 20; i++) push(99, 99.5, 98.5);
+  push(99, 100, 98.5);
+  for (let i = 21; i < 56; i++) {
+    const frac = (i - 20) / 35;
+    const c = 99 - frac * 19;
+    push(c, c + 0.5, c - 0.5);
+  }
+  for (let i = 56; i < 70; i++) {
+    const c = 85 + ((i - 56) / 13) * 11;
+    push(c, Math.min(98, c + 0.5), c - 0.5);
+  }
+  for (let i = 70; i < 80; i++) push(94, 95, 92, 1000);
+  if (opts.breakout) push(97, 97.5, 94.8, 4000);
+  return out;
+}
+
+describe('computeSwingFacts — cup and handle', () => {
+  test('extracts cup and handle facts and matches the S9 scanner', () => {
+    const facts = computeSwingFacts(cupHandleBars(), []);
+    assert.equal(facts.cupHigh, 100);
+    assert.equal(facts.cupLow, 79.5);
+    assert.equal(facts.cupDepthPct, 20.5);
+    assert.equal(facts.cupDeclineSessions, 35);
+    assert.equal(facts.handleLength, 10);
+    assert.equal(facts.handleHigh, 95);
+    assert.equal(facts.handleLow, 92);
+    assert.equal(facts.cupBreakout, false);
+    const ev = evaluateDefinition(DEFINITIONS_BY_ID['cup-handle'], facts);
+    assert.equal(ev.status, 'matched');
+    assert.equal(ev.passCount, 7);
+    assert.equal(ev.missingCount, 0);
+  });
+
+  test('flags a breakout above the prior handle high on 1.4x volume', () => {
+    const facts = computeSwingFacts(cupHandleBars({ breakout: true }), []);
+    assert.equal(facts.cupBreakout, true);
+    assert.equal(facts.volumeRatio20, 4);
+    assert.equal(facts.handleLength, 10);
+    const ev = evaluateDefinition(DEFINITIONS_BY_ID['cup-handle'], facts);
+    assert.equal(ev.status, 'matched');
+    const handleDepth = ev.criteria.find(c => c.key === 'handleDepthAtMost10Pct');
+    assert.match(handleDepth.actual, /breakout above prior handle high on ≥1\.4× volume/);
+  });
+
+  test('under 70 bars leaves cup-handle facts null and the scanner insufficient', () => {
+    const facts = computeSwingFacts(risingBars(60), []);
+    assert.equal(facts.cupDepthPct, null);
+    assert.equal(facts.handleDepthPct, null);
+    const ev = evaluateDefinition(DEFINITIONS_BY_ID['cup-handle'], facts);
+    assert.equal(ev.status, 'insufficient_data');
+    assert.equal(ev.missingCount, 7);
+    assert.equal(ev.failCount, 0);
+  });
+
+  test('a cup deeper than 35% fails the depth criterion rather than matching', () => {
+    const bars = cupHandleBars();
+    bars[55] = { ...bars[55], o: 60, h: 60.5, l: 59.5, c: 60 };
+    const facts = computeSwingFacts(bars, []);
+    assert.ok(facts.cupDepthPct > 35);
+    const ev = evaluateDefinition(DEFINITIONS_BY_ID['cup-handle'], facts);
+    assert.equal(ev.status, 'not_matched');
+    assert.equal(ev.criteria.find(c => c.key === 'cupDepth12to35').status, 'fail');
+    assert.equal(ev.criteria.find(c => c.key === 'cupLengthAtLeast7Weeks').status, 'pass');
+  });
+});

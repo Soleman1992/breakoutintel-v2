@@ -33,7 +33,7 @@ let validationEng = null;
 let alertsEngine  = null;
 let barSync = null;            // EOD OHLCV refresh (symbol_bars)
 let fundamentals = null;       // Screener/Yahoo fundamentals cache service
-let scannerDirectory = null;   // 28-scanner research directory
+let scannerDirectory = null;   // 29-scanner research directory
 let observationService = null; // manual stock observation tracker
 const runnerClaims = new Map(); // symbol -> expiry ms; claimed by external fetchers (GH runners)
 const ghDispatchState = { enabled: false, dispatches: 0, lastDispatchAt: null, lastError: null, lastSkipReason: null, fresh: null, missing: null, total: null };
@@ -1295,7 +1295,7 @@ async function start() {
       }
     }
 
-    // ── Scanner Directory (28 fundamental + swing scanners) ──────────────────
+    // ── Scanner Directory (29 fundamental + swing scanners) ──────────────────
     // Own try/catch: a failure here must not prevent the existing scanner,
     // portfolio and consensus engines from starting. Fundamental evaluation
     // uses only cached snapshots; swing evaluation uses stored bars.
@@ -1311,7 +1311,7 @@ async function start() {
         universeService,
       });
       app.use('/scanner-directory', require('./routes/scannerDirectory')(scannerDirectory));
-      console.log('[ScannerDirectory] 28 scanners + fundamentals cache ready ✓');
+      console.log('[ScannerDirectory] 29 scanners + fundamentals cache ready ✓');
 //
 // Automatic Fundamentals Sync Scheduler
 // Processes NSE universe symbols in batches to respect Screener.in rate limits

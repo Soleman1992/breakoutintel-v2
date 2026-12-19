@@ -313,6 +313,28 @@ describe('swingFramework per-stock theory checks', () => {
     assert.match(cup.actual, /cup depth 20\.5%/);
   });
 
+  test('cup with handle notes a breakout above the prior handle high on volume', () => {
+    const bars = [];
+    for (let i = 0; i < 20; i++) bars.push(bar(i, 99, { o: 99, h: 99.5, l: 98.5, v: 1000 }));
+    bars.push(bar(20, 99, { o: 99, h: 100, l: 98.5, v: 1000 }));
+    for (let i = 21; i < 56; i++) {
+      const frac = (i - 20) / 35;
+      const c = 99 - frac * 19;
+      bars.push(bar(i, c, { o: c, h: c + 0.5, l: c - 0.5, v: 1000 }));
+    }
+    for (let i = 56; i < 70; i++) {
+      const c = 85 + ((i - 56) / 13) * 11;
+      bars.push(bar(i, c, { o: c, h: Math.min(98, c + 0.5), l: c - 0.5, v: 1000 }));
+    }
+    for (let i = 70; i < 80; i++) bars.push(bar(i, 94, { o: 94, h: 95, l: 92, v: 1000 }));
+    bars.push(bar(80, 97, { o: 95, h: 97.5, l: 94.8, v: 4000 }));
+    const facts = computeSwingFacts(bars, []);
+    const res = computeStockChecks(bars, facts, {});
+    const cup = checkById(res.checks, 'cupHandle');
+    assert.equal(cup.status, 'pass');
+    assert.match(cup.actual, /handle breakout above prior handle high on ≥1\.4× volume/);
+  });
+
   test('quantitative fundamental proxies pass from cached fundamentals', () => {
     const bars = rising(300);
     bars[299] = bar(299, 252, { o: 249.5, h: 252.5, l: 249, v: 4000 });

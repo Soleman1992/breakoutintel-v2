@@ -69,6 +69,28 @@ function benchmarkBars(n) {
   });
 }
 
+function cupHandleBars(opts = {}) {
+  const out = [];
+  const push = (c, h, l, v = 1000) => {
+    const i = out.length;
+    out.push({ t: START + i * DAY, o: c, h, l, c, v });
+  };
+  for (let i = 0; i < 20; i++) push(99, 99.5, 98.5);
+  push(99, 100, 98.5);
+  for (let i = 21; i < 56; i++) {
+    const frac = (i - 20) / 35;
+    const c = 99 - frac * 19;
+    push(c, c + 0.5, c - 0.5);
+  }
+  for (let i = 56; i < 70; i++) {
+    const c = 85 + ((i - 56) / 13) * 11;
+    push(c, Math.min(98, c + 0.5), c - 0.5);
+  }
+  for (let i = 70; i < 80; i++) push(94, 95, 92, 1000);
+  if (opts.breakout) push(97, 97.5, 94.8, 4000);
+  return out;
+}
+
 describe('ScannerDirectoryService fundamentals scanners', () => {
   test('qglp-core classifies matched/not_matched/insufficient honestly and reports coverage and gaps', async () => {
     const records = new Map([
@@ -168,7 +190,7 @@ describe('ScannerDirectoryService fundamentals scanners', () => {
     assert.equal(r.coverage.missingSymbols, 1);
   });
 
-  test('runSummaries returns compact summaries for all 28 without criteria payloads', async () => {
+  test('runSummaries returns compact summaries for all 29 without criteria payloads', async () => {
     const universe = makeUniverse().slice(0, 3);
     const fundamentals = {
       ttlMs: () => TTL_MS,
@@ -191,7 +213,7 @@ describe('ScannerDirectoryService fundamentals scanners', () => {
     const summary = await svc.runSummaries();
     assert.equal(summary.generatedAt, new Date(NOW).toISOString());
     assert.equal(summary.universeTotal, 3);
-    assert.equal(summary.definitions.length, 28);
+    assert.equal(summary.definitions.length, 29);
     assert.match(summary.disclaimer, /not investment advice/i);
     for (const s of summary.definitions) {
       assert.equal(typeof s.id, 'string');
@@ -322,6 +344,54 @@ describe('ScannerDirectoryService swing scanners', () => {
     assert.equal(r.coverage.symbolsWithSma200, 1);
   });
 
+  test('cup-handle evaluates stored bars and matches a valid cup with a shallow handle', async () => {
+    const universe = [
+      { sym: 'CUP.NS', name: 'Cup Co', sector: 'IT', industry: 'Software', cap: 'Mid' },
+      { sym: 'NOBARS.NS', name: 'No Bars', sector: 'IT', industry: 'Software', cap: 'Mid' },
+    ];
+    const barCalls = [];
+    const barStore = {
+      async getDailyMany(symbols, limit) {
+        barCalls.push([symbols, limit]);
+        return new Map([['CUP', cupHandleBars()]]);
+      },
+    };
+    const market = { async _fetchYahooOHLCV() { return benchmarkBars(300); } };
+    const svc = new ScannerDirectoryService({ db: {}, universe, barStore, market, now: () => NOW });
+
+    const r = await svc.runScanner('cup-handle');
+    assert.deepEqual(barCalls, [[['CUP', 'NOBARS'], 300]]);
+    assert.equal(r.scanner.code, 'S9');
+    assert.equal(r.scanner.name, 'Cup & Handle');
+    assert.equal(r.universe.matched, 1);
+    assert.equal(r.universe.insufficient, 1);
+    assert.equal(r.matches.length, 1);
+    const m = r.matches[0];
+    assert.equal(m.symbol, 'CUP');
+    assert.equal(m.passCount, 7);
+    assert.equal(m.totalCount, 7);
+    for (const c of m.criteria) assert.equal(c.status, 'pass', c.key);
+    assert.match(m.criteria.find(c => c.key === 'cupDepth12to35').actual, /20\.50%/);
+    assert.equal(m.metrics.cupDepthPct, 20.5);
+    assert.equal(typeof m.metrics.handleDepthPct, 'number');
+    assert.equal(r.coverage.symbolsWithBars, 1);
+  });
+
+  test('cup-handle notes a breakout above the prior handle high on strong volume', async () => {
+    const universe = [{ sym: 'CUP.NS', name: 'Cup Co', sector: 'IT', industry: 'Software', cap: 'Mid' }];
+    const barStore = {
+      async getDailyMany() { return new Map([['CUP', cupHandleBars({ breakout: true })]]); },
+    };
+    const market = { async _fetchYahooOHLCV() { return benchmarkBars(300); } };
+    const svc = new ScannerDirectoryService({ db: {}, universe, barStore, market, now: () => NOW });
+
+    const r = await svc.runScanner('cup-handle');
+    assert.equal(r.universe.matched, 1);
+    const handle = r.matches[0].criteria.find(c => c.key === 'handleDepthAtMost10Pct');
+    assert.equal(handle.status, 'pass');
+    assert.match(handle.actual, /breakout above prior handle high on ≥1\.4× volume/);
+  });
+
   test('a failing bar store or benchmark fetch degrades to empty context without throwing', async () => {
     const universe = [{ sym: 'STOCK.NS', name: 'Stock', sector: 'IT', industry: 'Software', cap: 'Mid' }];
     const barStore = { async getDailyMany() { throw new Error('symbol_bars missing'); } };
@@ -358,7 +428,7 @@ describe('ScannerDirectoryService directory and edge cases', () => {
     const d = await svc.listDirectory();
     assert.equal(d.generatedAt, new Date(NOW).toISOString());
     assert.equal(d.universeTotal, 5);
-    assert.equal(d.definitions.length, 28);
+    assert.equal(d.definitions.length, 29);
     for (const def of d.definitions) {
       assert.equal('criteria' in def, false);
       assert.equal(typeof def.name, 'string');

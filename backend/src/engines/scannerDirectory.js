@@ -1,5 +1,5 @@
 /**
- * scannerDirectory.js — metadata + tri-state criteria for all 28 screeners.
+ * scannerDirectory.js — metadata + tri-state criteria for all 29 screeners.
  *
  * Each criterion's `pass(facts)` returns true, false, or null. Null means the
  * required input was unavailable and is never treated as a pass or a fail.
@@ -730,6 +730,86 @@ const DEFINITIONS = [
           if (f.close == null || f.dayHigh == null || f.dayLow == null || f.dayHigh <= f.dayLow) return null;
           return (f.close - f.dayLow) / (f.dayHigh - f.dayLow) >= 0.75;
         },
+      },
+    ],
+  },
+  {
+    id: 'cup-handle',
+    code: 'S9',
+    name: 'Cup & Handle',
+    category: 'swing',
+    source: 'William O’Neil — Cup with Handle base (CANSLIM / IBD)',
+    horizon: 'Weeks to months',
+    summary: 'A U-shaped cup of 12–35% over at least 7 weeks that recovers near its old high, then forms a shallow handle — the classic base to watch for a potential breakout above the handle high.',
+    evidence: 'O’Neil’s cup with handle is a practitioner chart pattern from CANSLIM/IBD case studies; it is a discretionary shape and has limited peer-reviewed validation as a mechanical rule.',
+    caveat: 'The cup and handle are detected mechanically from stored daily bars: a cup high before the last 10 sessions, a cup low afterward, and the last 5–10 sessions as the handle. A valid shape can still fail. The entry trigger — a close above the handle high on volume well above average — is not required for a match; it is shown as a note and must be confirmed manually.',
+    manualChecks: ['Judge the shape visually: smooth U-shaped cup, not a V-shaped or jagged decline', 'Wait for a close above the handle high on strongly above-average volume as the entry trigger', 'Check the prior uptrend, base count and upcoming earnings'],
+    dataNotes: 'Needs at least 70 stored daily bars. Cup high = highest high before the last 10 sessions (up to ~325 sessions back). Cup low = lowest low after the cup high. Handle = last 5–10 sessions after the cup low; handle depth = (handle high − handle low) ÷ handle high. Breakout note = close above the prior handle high (excluding today) on ≥1.4× the prior 20-session average volume. Stored history is capped at 300 sessions.',
+    rules: [
+      'Cup depth 12%–35%',
+      'Cup decline lasts at least 35 sessions (~7 weeks)',
+      'Close recovers at least 60% of the cup decline',
+      'Close within 10% of the cup high',
+      'Handle lasts 5–10 sessions, is ≤10% deep and stays below the cup high',
+    ],
+    criteria: [
+      {
+        key: 'cupDepth12to35',
+        label: 'Cup depth 12%–35%',
+        expected: 'Cup depth between 12% and 35%',
+        actual: (f) => (f.cupDepthPct == null ? null : `${f.cupDepthPct.toFixed(2)}% (high ${f.cupHigh.toFixed(2)}, low ${f.cupLow.toFixed(2)})`),
+        pass: (f) => {
+          if (!isNumber(f.cupDepthPct)) return null;
+          return f.cupDepthPct >= 12 && f.cupDepthPct <= 35;
+        },
+      },
+      {
+        key: 'cupLengthAtLeast7Weeks',
+        label: 'Cup length ≥ 7 weeks',
+        expected: 'Cup high to cup low ≥ 35 sessions (~7 weeks)',
+        actual: (f) => (f.cupDeclineSessions == null ? null : `${f.cupDeclineSessions} sessions`),
+        pass: (f) => compareNum(f.cupDeclineSessions, '>=', 35),
+      },
+      {
+        key: 'recoveryAbove60Pct',
+        label: 'Recovery ≥ 60% of cup',
+        expected: 'Close recovers ≥ 60% of the cup decline',
+        actual: (f) => (f.cupRecoveryPct == null ? null : `${f.cupRecoveryPct.toFixed(2)}%`),
+        pass: (f) => compareNum(f.cupRecoveryPct, '>=', 60),
+      },
+      {
+        key: 'within10PctCupHigh',
+        label: 'Close within 10% of cup high',
+        expected: 'Close ≥ 0.90 × cup high',
+        actual: (f) => (f.close == null || f.cupHigh == null ? null : `${f.close.toFixed(2)} vs ${(0.9 * f.cupHigh).toFixed(2)} (cup high ${f.cupHigh.toFixed(2)})`),
+        pass: (f) => compareNum(f.close, '>=', f.cupHigh == null ? null : 0.9 * f.cupHigh),
+      },
+      {
+        key: 'handleLength5to10',
+        label: 'Handle length 5–10 sessions',
+        expected: 'Handle spans 5 to 10 sessions after the cup low',
+        actual: (f) => (f.handleLength == null ? null : `${f.handleLength} sessions`),
+        pass: (f) => {
+          if (!isNumber(f.handleLength)) return null;
+          return f.handleLength >= 5 && f.handleLength <= 10;
+        },
+      },
+      {
+        key: 'handleDepthAtMost10Pct',
+        label: 'Handle depth ≤ 10%',
+        expected: 'Handle depth ≤ 10%',
+        actual: (f) => {
+          if (f.handleDepthPct == null) return null;
+          return `${f.handleDepthPct.toFixed(2)}% over ${f.handleLength} sessions${f.cupBreakout === true ? '; breakout above prior handle high on ≥1.4× volume' : ''}`;
+        },
+        pass: (f) => compareNum(f.handleDepthPct, '<=', 10),
+      },
+      {
+        key: 'handleBelowCupHigh',
+        label: 'Handle below cup high',
+        expected: 'Handle high < cup high',
+        actual: (f) => (f.handleHigh == null || f.cupHigh == null ? null : `${f.handleHigh.toFixed(2)} vs cup high ${f.cupHigh.toFixed(2)}`),
+        pass: (f) => compareNum(f.handleHigh, '<', f.cupHigh),
       },
     ],
   },
