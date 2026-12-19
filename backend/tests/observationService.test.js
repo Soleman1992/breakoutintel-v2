@@ -457,6 +457,30 @@ describe('ObservationService list', () => {
     assert.equal(out.generatedAt, iso(NOW));
   });
 
+  test('DATE columns returned as local-midnight Date objects keep their calendar date', () => {
+    const { svc } = service({ universeService: universeService() });
+    const row = seedRow({
+      id: 3,
+      symbol: 'TCS',
+      added_at: new Date(2026, 11, 9),
+      entry_date: new Date(2026, 11, 9),
+      entry_price: 100,
+      prev_close: 98,
+      expires_at: new Date(2027, 0, 9),
+    });
+    const bars = new Map([['TCS', [
+      bar('2026-12-09', 100), bar('2026-12-10', 104), bar('2026-12-16', 110), bar('2026-12-18', 112),
+    ]]]);
+    const item = svc._buildItem(row, bars, NOW);
+    assert.equal(item.entryDate, '2026-12-09');
+    assert.equal(item.addedAt, new Date(2026, 11, 9).toISOString());
+    assert.equal(item.expiresAt, new Date(2027, 0, 9).toISOString());
+    assert.equal(item.daysTracked, 10);
+    assert.equal(item.return1WPct, 10);
+    assert.deepEqual(item.history[0], { date: '2026-12-09', close: 100, pct: 0 });
+    assert.equal(item.history[item.history.length - 1].date, '2026-12-18');
+  });
+
   test('excludes removed and expired rows and handles missing bars', async () => {
     const db = fakeDb();
     db.state.rows.push(

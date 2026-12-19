@@ -54,6 +54,14 @@ function utcDate(ms) {
   return new Date(Number(ms)).toISOString().slice(0, 10);
 }
 
+// pg parses SQL DATE columns as local-midnight Date objects; read them back
+// with local getters so the calendar date never shifts with server timezone.
+function localYmd(d) {
+  const dt = d instanceof Date ? d : new Date(d);
+  if (!Number.isFinite(dt.getTime())) return null;
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
 function normalizeYahooSector(yahoo) {
   const sector = yahoo && yahoo.sector ? String(yahoo.sector).trim() : '';
   const industry = yahoo && yahoo.industry ? String(yahoo.industry).trim() : '';
@@ -338,7 +346,10 @@ class ObservationService {
             entry_price, prev_close, entry_change_pct, price_source,
             tracking_days, max_days, expires_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,$8::date,$9,$10,$11,$12,$13,$14,$15::timestamptz)
-         RETURNING *`,
+         RETURNING id, symbol, name, sector, source, source_label, note, added_at,
+                   to_char(entry_date, 'YYYY-MM-DD') AS entry_date,
+                   entry_price, prev_close, entry_change_pct, price_source,
+                   tracking_days, max_days, expires_at`,
         [
           symbol, name, sector, source, sourceLabel, note, nowIso, cap.entryDate,
           cap.entryPrice, cap.prevClose, cap.entryChangePct, cap.priceSource,
@@ -497,7 +508,7 @@ class ObservationService {
     const prevClose = numOrNull(row.prev_close);
     const entryDate = typeof row.entry_date === 'string'
       ? row.entry_date.slice(0, 10)
-      : utcDate(new Date(row.entry_date).getTime());
+      : localYmd(row.entry_date);
 
     const addedAtMs = row.added_at instanceof Date ? row.added_at.getTime() : Date.parse(row.added_at);
     const expiresAtMs = row.expires_at instanceof Date ? row.expires_at.getTime() : Date.parse(row.expires_at);
