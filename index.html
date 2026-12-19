@@ -11,7 +11,7 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%232563EB'/><text x='50%' y='56%' font-family='monospace' font-weight='700' font-size='14' fill='white' text-anchor='middle' dominant-baseline='middle'>BI</text></svg>">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.31.0/dist/tabler-icons.min.css">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<link rel="stylesheet" href="public/styles.css?v=20261216-screeners">
+<link rel="stylesheet" href="public/styles.css?v=20261219-observations">
 </head>
 <body>
 <div class="term">
@@ -66,6 +66,7 @@
   <div class="sb-it" id="nav-news" onclick="switchView('news')"><div class="sb-lb"><i class="ti ti-news" style="font-size:14px"></i><span>News</span></div></div>
   <div class="sb-it" id="nav-rankings" onclick="switchView('rankings')"><div class="sb-lb"><i class="ti ti-trophy" style="font-size:14px"></i><span>Rankings</span></div></div>
   <div class="sb-it" id="nav-scanner-directory" onclick="switchView('scanner-directory')"><div class="sb-lb"><i class="ti ti-layout-grid" style="font-size:14px"></i><span>Scanners Directory</span></div></div>
+  <div class="sb-it" id="nav-observations" onclick="switchView('observations')"><div class="sb-lb"><i class="ti ti-eye" style="font-size:14px"></i><span>Observations</span></div><div class="sb-bd bg-b" id="sb-ob">—</div></div>
   <div class="sb-it" id="nav-signal-perf" onclick="switchView('signal-perf')"><div class="sb-lb"><i class="ti ti-target-arrow" style="font-size:14px"></i><span>Signal Performance</span></div></div>
   <div class="sb-sec">Watchlist</div>
   <div class="sb-it" onclick="setFilter('pre')"><div class="sb-lb"><div style="width:6px;height:6px;border-radius:50%;background:var(--warn);flex-shrink:0"></div><span>Pre-Breakout</span></div><div class="sb-bd bg-y" id="sb-pre">—</div></div>
@@ -639,6 +640,34 @@
   </div>
 </div>
 
+<!-- ── Stock Observations — manual tracking from any scanner or symbol ──── -->
+<div id="view-observations" style="display:none">
+  <div class="sd-wrap">
+    <div class="sd-head">
+      <div class="sd-headmain">
+        <div class="sd-title"><i class="ti ti-eye" style="font-size:14px;color:var(--acc2)"></i> Stock Observations</div>
+        <div class="sd-sub">Add any stock manually or from a scanner match · entry price + previous close captured at add · tracked for 15 days primary window, 30 days max</div>
+      </div>
+      <div class="sd-headmeta">
+        <span class="sd-chip" id="ob-cache-chip">Updated —</span>
+        <button class="sd-btn" id="ob-refresh-btn" onclick="obRefresh()"><i class="ti ti-refresh"></i> Refresh prices</button>
+      </div>
+    </div>
+    <div class="sd-banner">Personal research list, not recommendations. Returns use stored daily closes from entry; prices refresh after market close or when you press Refresh prices.</div>
+    <div class="ob-addbar">
+      <input id="ob-sym" class="sd-search ob-sym-in" list="ob-sym-dl" placeholder="Add stock — NSE symbol or company name (e.g. TCS)" oninput="obOnSymInput()" onkeydown="if(event.key==='Enter'){obAddManual();}" autocomplete="off" maxlength="120">
+      <datalist id="ob-sym-dl"></datalist>
+      <input id="ob-note" class="sd-search ob-note-in" placeholder="Note (optional) — why observe this stock?" onkeydown="if(event.key==='Enter'){obAddManual();}" autocomplete="off" maxlength="500">
+      <button class="sd-btn ob-add-btn" id="ob-add-btn" onclick="obAddManual()"><i class="ti ti-plus"></i> Observe</button>
+      <span class="ob-addmsg" id="ob-addmsg"></span>
+    </div>
+    <div class="ob-stats" id="ob-stats"></div>
+    <div class="ob-srcs" id="ob-srcs"></div>
+    <div class="ob-list" id="ob-list"><div class="sd-loading">Loading observations…</div></div>
+    <div class="sd-note">Each observation tracks day change, total return from entry, 1W (close on/before entry+7 days) and 15D (close on/before entry+15 days) milestones, plus max/min closes since entry. Observations stay active for 30 days unless removed early; pending milestones show the day count instead of 0%.</div>
+  </div>
+</div>
+
 <!-- ── Signal Performance — forward outcomes of published consensus signals ── -->
 <div id="view-signal-perf" style="display:none">
   <div class="panel">
@@ -1167,6 +1196,6 @@
   </div>
 </div>
 
-<script src="public/app.js?v=20261216-screeners"></script>
+<script src="public/app.js?v=20261219-observations"></script>
 </body>
 </html>

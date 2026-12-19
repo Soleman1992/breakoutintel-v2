@@ -21,6 +21,7 @@
  *   17. 016_trade_charges.sql               — India charges + net P&L columns
  *   18. 017_fundamentals_cache.sql         — Screener/Yahoo fundamentals cache
  *   19. 018_nse_universe.sql              — NSE-listed equity universe
+ *   20. 019_stock_observations.sql         — manual stock observation tracker
  *
  * All statements use IF NOT EXISTS guards — safe to re-run every startup.
  *
@@ -62,6 +63,7 @@ const SQL_FILES = [
   path.join(MIGRATIONS_DIR, '016_trade_charges.sql'),
   path.join(MIGRATIONS_DIR, '017_fundamentals_cache.sql'),
   path.join(MIGRATIONS_DIR, '018_nse_universe.sql'),
+  path.join(MIGRATIONS_DIR, '019_stock_observations.sql'),
 ];
 
 async function runMigrations(pool) {

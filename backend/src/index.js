@@ -34,6 +34,7 @@ let alertsEngine  = null;
 let barSync = null;            // EOD OHLCV refresh (symbol_bars)
 let fundamentals = null;       // Screener/Yahoo fundamentals cache service
 let scannerDirectory = null;   // 28-scanner research directory
+let observationService = null; // manual stock observation tracker
 const runnerClaims = new Map(); // symbol -> expiry ms; claimed by external fetchers (GH runners)
 const ghDispatchState = { enabled: false, dispatches: 0, lastDispatchAt: null, lastError: null, lastSkipReason: null, fresh: null, missing: null, total: null };
 let holdingsAuthed = false;   // Holdings module auth gate (PR-0)
@@ -1488,6 +1489,25 @@ if (process.env.GH_DISPATCH_DISABLED !== 'true' && process.env.GH_DISPATCH_TOKEN
       console.warn('[ScannerDirectory] Failed to start (non-fatal):', e.message);
       fundamentals = null;
       scannerDirectory = null;
+    }
+
+    // ── Stock Observations — manual add from any scanner match or symbol ────
+    // Track entry price / prev close, day move, total return, 1W and 15D
+    // milestones for 15-day primary window (30-day max). Own try/catch.
+    try {
+      const ObservationService = require('./services/observationService');
+      observationService = new ObservationService({
+        db,
+        market,
+        barStore: market?.barStore || null,
+        fundamentals,
+        universeService,
+      });
+      app.use('/observations', require('./routes/observations')(observationService));
+      console.log('[Observations] manual stock observation tracker ready ✓');
+    } catch (e) {
+      console.warn('[Observations] Failed to start (non-fatal):', e.message);
+      observationService = null;
     }
 
     // Inject market into portfolio + analytics services

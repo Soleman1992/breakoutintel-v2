@@ -1541,7 +1541,7 @@ async function init(){
 init();
 
 // ─── VIEW SWITCHING ───────────────────────────────────────────────────────────
-var VIEWS = ['dashboard','scanner','strategies','portfolio','news','alerts-breakout','alerts-volume','alerts-news','fiidii','rankings','scanner-directory','signal-perf','holdings'];
+var VIEWS = ['dashboard','scanner','strategies','portfolio','news','alerts-breakout','alerts-volume','alerts-news','fiidii','rankings','scanner-directory','observations','signal-perf','holdings'];
 var activeView = 'dashboard';
 
 function switchView(view) {
@@ -1568,7 +1568,7 @@ function switchView(view) {
   // #main is flex:1 and stays visible-but-empty when a sibling view is active, so
   // it splits the row with that view. Views that fill the pane must hide it
   // explicitly and own their own vertical scrolling.
-  var fullPaneView = view === 'holdings' || view === 'scanner-directory';
+  var fullPaneView = view === 'holdings' || view === 'scanner-directory' || view === 'observations';
   if (mainEl) mainEl.style.display = fullPaneView ? 'none' : '';
   var rkView = document.getElementById('view-rankings');
   if (rkView && view === 'rankings') {
@@ -1600,6 +1600,7 @@ function switchView(view) {
   if (view === 'portfolio') renderPortfolioView();
   if (view === 'rankings') renderRankingsView();
   if (view === 'scanner-directory') initScannerDirectory();
+  if (view === 'observations') initObservations();
   if (view === 'signal-perf') loadSignalPerformance();
 
   // Scroll main to top
@@ -4832,7 +4833,18 @@ function sdMatchHtml(m, sc) {
           (extraBits.length ? '<span class="sd-q-meta">' + escHtml(extraBits.join(' · ')) + '</span>' : '') +
         '</div>' +
       '</div>' +
-      '<span class="sd-pill pass">' + escHtml(passLabel) + '</span>' +
+      '<span class="sd-match-actions">' +
+        '<button type="button" class="sd-btn sd-ob-btn' + (obIsObserved(m.symbol) ? ' on' : '') + '"' +
+          ' data-ob-add="' + escHtml(m.symbol) + '"' +
+          ' data-ob-name="' + escHtml(m.name || m.symbol) + '"' +
+          ' data-ob-sector="' + escHtml(m.sector || '') + '"' +
+          ' data-ob-source="' + escHtml(sc.id || 'scanner') + '"' +
+          ' data-ob-source-label="' + escHtml(sc.name || sc.id || 'Scanner') + '"' +
+          ' title="Add ' + escHtml(m.symbol) + ' to observations — captures current price">' +
+          '<i class="ti ti-eye"></i><span class="sd-ob-lb">' + (obIsObserved(m.symbol) ? 'Observing' : 'Observe') + '</span>' +
+        '</button>' +
+        '<span class="sd-pill pass">' + escHtml(passLabel) + '</span>' +
+      '</span>' +
     '</summary>' +
     sdSnapHtml(m, sc) +
     '<div class="sd-match-body">' + crits + '</div>' +
@@ -4845,6 +4857,13 @@ function sdMatchBindList(root) {
     el.addEventListener('click', function() {
       sdState.matchExpanded = el.getAttribute('data-sd-show-all') === '1';
       sdRenderMatchesList();
+    });
+  });
+  root.querySelectorAll('[data-ob-add]').forEach(function(btn) {
+    btn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      obAddFromBtn(btn);
     });
   });
 }
@@ -5118,3 +5137,489 @@ function sdRenderDetail() {
   el.innerHTML = parts.join('');
   sdBindActions(el);
 }
+
+// ─── STOCK OBSERVATIONS ──────────────────────────────────────────────────────
+var obState = {
+  started: false,
+  loading: false,
+  loadedAt: 0,
+  items: [],
+  summary: null,
+  bySource: [],
+  generatedAt: null,
+  err: null,
+  observed: {},
+  addBusy: false,
+  bound: false,
+  suggestTimer: null,
+  suggestSeq: 0
+};
+
+function obIsObserved(sym) {
+  return !!(obState.observed && sym && obState.observed[sym]);
+}
+
+async function obFetch(path, opts) {
+  opts = opts || {};
+  var init = { method: opts.method || 'GET', signal: AbortSignal.timeout(opts.timeoutMs || 30000) };
+  if (opts.body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = JSON.stringify(opts.body);
+  }
+  var resp = await fetch(BACKEND + path, init);
+  var json = null;
+  try { json = await resp.json(); } catch (e) { json = null; }
+  if (!resp.ok || !json || json.ok !== true) {
+    var msg = (json && json.error) || ('HTTP ' + resp.status);
+    throw new Error(msg);
+  }
+  return json.data;
+}
+
+function obBindListOnce() {
+  if (obState.bound) return;
+  var list = document.getElementById('ob-list');
+  if (!list) return;
+  obState.bound = true;
+  list.addEventListener('click', function(ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-ob-remove]') : null;
+    if (!btn || !list.contains(btn)) return;
+    ev.preventDefault();
+    obRemove(btn.getAttribute('data-ob-remove'));
+  });
+}
+
+function initObservations() {
+  obBindListOnce();
+  if (!obState.started) {
+    obState.started = true;
+    obLoad(false);
+    return;
+  }
+  if (!obState.loading && Date.now() - obState.loadedAt > 120000) {
+    obLoad(false);
+    return;
+  }
+  obRender();
+}
+
+function obPreload() {
+  if (obState.started || obState.loading || obState.loadedAt) return;
+  obLoad(false);
+}
+
+async function obLoad(refresh) {
+  if (obState.loading) return;
+  obState.loading = true;
+  var doRefresh = refresh === true;
+  obSyncControls();
+  if (!obState.items.length) obRender();
+  try {
+    var data = await obFetch('/observations' + (doRefresh ? '?refresh=1' : ''), { timeoutMs: doRefresh ? 90000 : 30000 });
+    var items = (data && Array.isArray(data.items)) ? data.items : [];
+    obState.items = items;
+    obState.summary = (data && data.summary) || null;
+    obState.bySource = (data && Array.isArray(data.bySource)) ? data.bySource : [];
+    obState.generatedAt = (data && data.generatedAt) || null;
+    obState.loadedAt = Date.now();
+    obState.err = null;
+    obState.observed = {};
+    items.forEach(function(it) {
+      if (it && it.symbol) obState.observed[it.symbol] = it;
+    });
+  } catch (e) {
+    obState.err = (e && e.message) ? e.message : String(e);
+  } finally {
+    obState.loading = false;
+    obSyncControls();
+    obRender();
+    obSyncMatchButtons();
+  }
+}
+
+function obRefresh() {
+  if (obState.loading) return;
+  obLoad(true);
+}
+
+function obSyncControls() {
+  var rbtn = document.getElementById('ob-refresh-btn');
+  if (rbtn) {
+    rbtn.disabled = obState.loading;
+    rbtn.innerHTML = obState.loading
+      ? '<i class="ti ti-refresh sd-spin"></i> Loading…'
+      : '<i class="ti ti-refresh"></i> Refresh prices';
+  }
+  var abtn = document.getElementById('ob-add-btn');
+  if (abtn) abtn.disabled = obState.addBusy;
+  var chip = document.getElementById('ob-cache-chip');
+  if (chip) {
+    chip.textContent = obState.generatedAt
+      ? 'Updated ' + sdFmtTime(obState.generatedAt)
+      : (obState.loading ? 'Loading…' : 'Updated —');
+    chip.title = obState.generatedAt || '';
+  }
+}
+
+function obSetAddMsg(text, cls) {
+  var el = document.getElementById('ob-addmsg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'ob-addmsg' + (cls ? ' ' + cls : '');
+}
+
+function obToast(msg, cls) {
+  var el = document.getElementById('ob-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'ob-toast';
+    el.className = 'ob-toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.className = 'ob-toast show ' + (cls || '');
+  clearTimeout(obToast._t);
+  obToast._t = setTimeout(function() {
+    el.className = 'ob-toast ' + (cls || '');
+  }, 3800);
+}
+
+function obFmtAbs(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '—';
+  if (v === 0) return sdFmtPx(0);
+  return (v < 0 ? '-' : '+') + sdFmtPx(Math.abs(v));
+}
+
+function obStatTile(label, value, cls, sub) {
+  return '<div class="ob-stat" title="' + escHtml(sub || '') + '">' +
+    '<div class="ob-stat-l">' + escHtml(label) + '</div>' +
+    '<div class="ob-stat-v ' + (cls || '') + '">' + escHtml(value) + '</div>' +
+    (sub ? '<div class="ob-stat-s">' + escHtml(sub) + '</div>' : '') +
+  '</div>';
+}
+
+function obPhaseText(it) {
+  if (it.phase === 'extended') {
+    return 'Extended · day ' + it.daysTracked + ' of ' + it.maxDays;
+  }
+  return 'Primary · day ' + it.daysTracked + ' of ' + it.trackingDays;
+}
+
+function obMilestoneTile(label, pct, daysTracked, targetDays) {
+  var hasPct = typeof pct === 'number' && isFinite(pct);
+  var pending = !hasPct && daysTracked < targetDays;
+  var val = pending ? 'Day ' + daysTracked + '/' + targetDays : sdFmtSignedPct(pct);
+  var cls = pending ? 'ob-pending' : sdChgCls(pct);
+  var sub = label + ' return from entry' + (pending ? ' (pending)' : '');
+  return '<div class="ob-m" title="' + escHtml(sub) + '">' +
+    '<div class="ob-m-l">' + escHtml(label) + ' return</div>' +
+    '<div class="ob-m-v ' + cls + '">' + escHtml(val) + '</div>' +
+  '</div>';
+}
+
+function obSparkHtml(it) {
+  var hist = Array.isArray(it.history) ? it.history : [];
+  var pts = hist.filter(function(h) {
+    return h && typeof h.close === 'number' && isFinite(h.close);
+  });
+  if (pts.length < 2) {
+    return '<div class="ob-spark ob-spark-empty">No stored closes after entry yet — the chart appears after the next daily bar.</div>';
+  }
+  var closes = pts.map(function(h) { return h.close; });
+  var min = Math.min.apply(null, closes);
+  var max = Math.max.apply(null, closes);
+  var flat = max === min;
+  var span = flat ? 1 : (max - min);
+  var W = 170, H = 46, padX = 3, padY = 4;
+  var yOf = function(v) {
+    if (flat) return H / 2;
+    return padY + (1 - (v - min) / span) * (H - padY * 2);
+  };
+  var coords = pts.map(function(h, i) {
+    var x = padX + (i / (pts.length - 1)) * (W - padX * 2);
+    return x.toFixed(1) + ',' + yOf(h.close).toFixed(1);
+  }).join(' ');
+  var up = closes[closes.length - 1] >= closes[0];
+  var entryLine = '';
+  if (typeof it.entryPrice === 'number' && isFinite(it.entryPrice)) {
+    var ey = yOf(it.entryPrice);
+    if (ey < 0) ey = 0;
+    if (ey > H) ey = H;
+    entryLine = '<line x1="0" y1="' + ey.toFixed(1) + '" x2="' + W + '" y2="' + ey.toFixed(1) + '" style="stroke:var(--t3)" stroke-width="1" stroke-dasharray="3 3" opacity=".55"/>';
+  }
+  return '<div class="ob-spark">' +
+    '<svg class="ob-spark-svg ' + (up ? 'up' : 'dn') + '" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Close since entry: ' + escHtml(sdFmtPx(it.entryPrice)) + ' to ' + escHtml(sdFmtPx(it.currentPrice)) + '">' +
+      entryLine +
+      '<polyline fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" points="' + coords + '"/>' +
+    '</svg>' +
+    '<div class="ob-spark-lb"><span>Entry ' + escHtml(sdFmtPx(it.entryPrice)) + '</span><span>Latest ' + escHtml(sdFmtPx(it.currentPrice)) + (it.currentDate ? ' · ' + escHtml(it.currentDate) : '') + '</span></div>' +
+  '</div>';
+}
+
+function obItemHtml(it) {
+  var sym = String(it.symbol || '').toUpperCase();
+  var totalCls = sdChgCls(it.totalReturnPct);
+  var dayCls = sdChgCls(it.dayChangePct);
+  var phaseCls = it.phase === 'extended' ? 'ext' : 'pri';
+  var srcTxt = it.sourceLabel || it.source || 'Manual add';
+  var entryOn = it.addedAt ? sdFmtTime(it.addedAt) : (it.entryDate || '—');
+  var subBits = [
+    'Added ' + entryOn + ' at ' + sdFmtPx(it.entryPrice),
+    'prev close ' + sdFmtPx(it.prevClose),
+    (it.entryChangePct != null ? 'entry day ' + sdFmtSignedPct(it.entryChangePct) : null),
+    (it.priceSource === 'screener' ? 'entry price from Screener snapshot' : null)
+  ].filter(Boolean);
+  var noteHtml = it.note ? '<div class="ob-note">' + escHtml(it.note) + '</div>' : '';
+  var metrics = [
+    '<div class="ob-m" title="Latest close' + (it.currentDate ? ' on ' + escHtml(it.currentDate) : '') + ' and day change">' +
+      '<div class="ob-m-l">Current</div>' +
+      '<div class="ob-m-v">' + escHtml(sdFmtPx(it.currentPrice)) + '</div>' +
+      '<div class="ob-m-s ' + dayCls + '">' + (it.dayChangePct == null ? 'Day —' : 'Day ' + escHtml(sdFmtSignedPct(it.dayChangePct))) + '</div>' +
+    '</div>',
+    '<div class="ob-m" title="Total return from entry price to latest close">' +
+      '<div class="ob-m-l">Total return</div>' +
+      '<div class="ob-m-v ' + totalCls + '">' + escHtml(sdFmtSignedPct(it.totalReturnPct)) + '</div>' +
+      '<div class="ob-m-s ' + totalCls + '">' + escHtml(obFmtAbs(it.totalReturnAbs)) + '</div>' +
+    '</div>',
+    obMilestoneTile('1W', it.return1WPct, it.daysTracked, 7),
+    obMilestoneTile('15D', it.return15DPct, it.daysTracked, 15),
+    '<div class="ob-m" title="Best close since entry (entry counts as 0%)">' +
+      '<div class="ob-m-l">Max</div>' +
+      '<div class="ob-m-v ' + sdChgCls(it.maxReturnPct) + '">' + escHtml(sdFmtSignedPct(it.maxReturnPct)) + '</div>' +
+    '</div>',
+    '<div class="ob-m" title="Worst close since entry (entry counts as 0%)">' +
+      '<div class="ob-m-l">Min</div>' +
+      '<div class="ob-m-v ' + sdChgCls(it.minReturnPct) + '">' + escHtml(sdFmtSignedPct(it.minReturnPct)) + '</div>' +
+    '</div>'
+  ].join('');
+  return '<div class="ob-item" data-ob-item="' + escHtml(sym) + '">' +
+    '<div class="ob-item-head">' +
+      '<div class="ob-item-main">' +
+        '<div class="ob-item-title">' +
+          '<span class="ob-sym">' + escHtml(sym) + '</span>' +
+          '<span class="ob-name">' + escHtml(it.name || sym) + '</span>' +
+          '<span class="ob-tag src" title="Added from: ' + escHtml(srcTxt) + '">' + escHtml(srcTxt) + '</span>' +
+          (it.sector ? '<span class="ob-tag">' + escHtml(it.sector) + '</span>' : '') +
+          '<span class="ob-tag phase ' + phaseCls + '">' + escHtml(obPhaseText(it)) + (it.daysLeft != null ? ' · ' + escHtml(String(it.daysLeft)) + 'd left' : '') + '</span>' +
+        '</div>' +
+        '<div class="ob-item-sub">' + escHtml(subBits.join(' · ')) + '</div>' +
+        noteHtml +
+      '</div>' +
+      '<div class="ob-item-actions">' +
+        '<span class="ob-total ' + totalCls + '">' + escHtml(sdFmtSignedPct(it.totalReturnPct)) +
+          '<small>' + (it.currentDate ? 'at ' + escHtml(it.currentDate) : 'no bars yet') + '</small>' +
+        '</span>' +
+        '<button type="button" class="sd-btn ob-rm" data-ob-remove="' + escHtml(String(it.id)) + '" title="Remove ' + escHtml(sym) + ' from observations"><i class="ti ti-x"></i> Remove</button>' +
+      '</div>' +
+    '</div>' +
+    '<div class="ob-item-body">' +
+      '<div class="ob-metrics">' + metrics + '</div>' +
+      obSparkHtml(it) +
+    '</div>' +
+  '</div>';
+}
+
+function obRender() {
+  var list = document.getElementById('ob-list');
+  if (!list) return;
+  obSyncControls();
+  var items = obState.items || [];
+  var sum = obState.summary;
+  var stats = document.getElementById('ob-stats');
+  var srcs = document.getElementById('ob-srcs');
+  var badge = document.getElementById('sb-ob');
+  if (badge) badge.textContent = sum ? String(sum.active) : (items.length ? String(items.length) : '—');
+
+  if (stats) {
+    if (sum) {
+      stats.innerHTML = [
+        obStatTile('Active', String(sum.active), '', 'primary 15D: ' + sum.inPrimaryWindow + ' · extended: ' + sum.inExtendedWindow),
+        obStatTile('Avg total return', sdFmtSignedPct(sum.avgTotalReturnPct), sdChgCls(sum.avgTotalReturnPct), 'entry to latest close'),
+        obStatTile('Median return', sdFmtSignedPct(sum.medianTotalReturnPct), sdChgCls(sum.medianTotalReturnPct), 'across active observations'),
+        obStatTile('Win rate', (sum.winRatePct == null ? '—' : sdFmtNum(sum.winRatePct) + '%'), '', 'observations above entry price'),
+        obStatTile('Avg day change', sdFmtSignedPct(sum.avgDayChangePct), sdChgCls(sum.avgDayChangePct), 'latest close-to-close move')
+      ].join('');
+    } else {
+      stats.innerHTML = '';
+    }
+  }
+  if (srcs) {
+    var groups = obState.bySource || [];
+    if (groups.length) {
+      srcs.innerHTML = '<span class="ob-srcs-lb">By source</span>' + groups.map(function(g) {
+        var ret = (typeof g.avgTotalReturnPct === 'number' && isFinite(g.avgTotalReturnPct)) ? g.avgTotalReturnPct : null;
+        var tip = (g.sourceLabel || g.source) + ' · ' + g.count + ' active · avg ' + sdFmtSignedPct(g.avgTotalReturnPct) + ' · win ' + (g.winRatePct == null ? '—' : g.winRatePct + '%');
+        return '<span class="ob-src-chip" title="' + escHtml(tip) + '">' +
+          escHtml(g.sourceLabel || g.source) +
+          ' <b>' + escHtml(sdFmtNum(g.count)) + '</b>' +
+          (ret == null ? '' : ' <span class="' + sdChgCls(ret) + '">' + escHtml(sdFmtSignedPct(ret)) + '</span>') +
+        '</span>';
+      }).join('');
+    } else {
+      srcs.innerHTML = '';
+    }
+  }
+
+  var errHtml = obState.err ? '<div class="sd-banner err">' + escHtml(obState.err) + '</div>' : '';
+  if (obState.loading && !items.length) {
+    list.innerHTML = errHtml + '<div class="sd-loading"><i class="ti ti-refresh sd-spin"></i> Loading observations…</div>';
+    return;
+  }
+  if (!items.length) {
+    list.innerHTML = errHtml +
+      '<div class="sd-empty ob-empty"><i class="ti ti-eye" style="font-size:18px;display:block;margin-bottom:5px;opacity:.6"></i>' +
+      'No observations yet.<br>Add any stock in the bar above, or click <b>Observe</b> on any scanner match to capture its current price and track it for 15 days (max 30).</div>';
+    return;
+  }
+  list.innerHTML = errHtml + items.map(obItemHtml).join('');
+}
+
+function obSyncMatchButtons() {
+  document.querySelectorAll('[data-ob-add]').forEach(function(btn) {
+    var sym = btn.getAttribute('data-ob-add');
+    var isObs = obIsObserved(sym);
+    btn.classList.toggle('on', isObs);
+    var lbl = btn.querySelector('.sd-ob-lb');
+    if (lbl) lbl.textContent = isObs ? 'Observing' : 'Observe';
+    btn.title = isObs
+      ? sym + ' is already in your observations'
+      : 'Add ' + sym + ' to observations — captures current price';
+  });
+}
+
+function obAddFromBtn(btn) {
+  if (!btn) return;
+  var sym = btn.getAttribute('data-ob-add');
+  if (!sym) return;
+  obAdd(sym, {
+    name: btn.getAttribute('data-ob-name') || null,
+    sector: btn.getAttribute('data-ob-sector') || null,
+    source: btn.getAttribute('data-ob-source') || 'manual',
+    sourceLabel: btn.getAttribute('data-ob-source-label') || null
+  });
+}
+
+async function obAdd(symbol, opts) {
+  opts = opts || {};
+  var sym = String(symbol || '').trim();
+  if (!sym) return null;
+  if (obState.addBusy) return null;
+  obState.addBusy = true;
+  obSyncControls();
+  obSetAddMsg('Adding ' + sym.toUpperCase() + '…', '');
+  try {
+    var data = await obFetch('/observations', {
+      method: 'POST',
+      body: {
+        symbol: sym,
+        name: opts.name || null,
+        sector: opts.sector || null,
+        source: opts.source || 'manual',
+        sourceLabel: opts.sourceLabel || null,
+        note: opts.note || null
+      },
+      timeoutMs: 60000
+    });
+    var item = data && data.item;
+    var already = !!(data && data.already);
+    if (item && item.symbol) {
+      obState.observed[item.symbol] = item;
+      var exists = (obState.items || []).some(function(x) { return x && x.id === item.id; });
+      if (!exists) obState.items.unshift(item);
+    }
+    var msg;
+    if (already) {
+      msg = (item && item.symbol ? item.symbol : sym.toUpperCase()) + ' is already in your observations' +
+        (item && item.entryDate ? ' (since ' + item.entryDate + ')' : '') + ' — not re-added';
+    } else if (item) {
+      msg = 'Added ' + item.symbol + ' at ' + sdFmtPx(item.entryPrice) +
+        (item.prevClose != null ? ' (prev close ' + sdFmtPx(item.prevClose) + ')' : '') +
+        ' · tracking up to ' + item.maxDays + ' days';
+    } else {
+      msg = 'Added ' + sym.toUpperCase();
+    }
+    obSetAddMsg(msg, already ? 'warn' : 'ok');
+    obToast(msg, already ? 'warn' : 'ok');
+    obSyncMatchButtons();
+    obRender();
+    if (obState.started) await obLoad(false);
+    return data;
+  } catch (e) {
+    var emsg = (e && e.message) ? e.message : String(e);
+    obSetAddMsg('Could not add ' + sym.toUpperCase() + ': ' + emsg, 'err');
+    obToast('Could not add ' + sym.toUpperCase() + ': ' + emsg, 'err');
+    return null;
+  } finally {
+    obState.addBusy = false;
+    obSyncControls();
+  }
+}
+
+function obAddManual() {
+  if (obState.addBusy) return;
+  var symEl = document.getElementById('ob-sym');
+  var noteEl = document.getElementById('ob-note');
+  var sym = symEl ? String(symEl.value || '').trim() : '';
+  if (!sym) {
+    obSetAddMsg('Type an NSE symbol or company name first', 'warn');
+    if (symEl) symEl.focus();
+    return;
+  }
+  var note = noteEl ? String(noteEl.value || '').trim() : '';
+  obAdd(sym, { source: 'manual', sourceLabel: 'Manual add', note: note || null }).then(function(data) {
+    if (data && data.item && symEl) {
+      symEl.value = '';
+      if (noteEl) noteEl.value = '';
+      var dl = document.getElementById('ob-sym-dl');
+      if (dl) dl.innerHTML = '';
+    }
+  });
+}
+
+function obOnSymInput() {
+  var inp = document.getElementById('ob-sym');
+  if (!inp) return;
+  var q = String(inp.value || '').trim();
+  clearTimeout(obState.suggestTimer);
+  var seq = ++obState.suggestSeq;
+  var dl0 = document.getElementById('ob-sym-dl');
+  if (q.length < 1) {
+    if (dl0) dl0.innerHTML = '';
+    return;
+  }
+  obState.suggestTimer = setTimeout(async function() {
+    try {
+      var data = await obFetch('/observations/symbols?q=' + encodeURIComponent(q), { timeoutMs: 15000 });
+      if (seq !== obState.suggestSeq) return;
+      var items = (data && Array.isArray(data.items)) ? data.items : [];
+      var dl = document.getElementById('ob-sym-dl');
+      if (!dl) return;
+      dl.innerHTML = items.map(function(it) {
+        return '<option value="' + escHtml(it.symbol) + '">' + escHtml(it.name || it.symbol) + '</option>';
+      }).join('');
+    } catch (e) { /* suggestions are best-effort */ }
+  }, 220);
+}
+
+async function obRemove(id) {
+  if (id == null) return;
+  var it = (obState.items || []).find(function(x) { return String(x.id) === String(id); });
+  var label = it ? it.symbol : ('#' + id);
+  if (!window.confirm('Remove ' + label + ' from observations?')) return;
+  try {
+    await obFetch('/observations/' + encodeURIComponent(id), { method: 'DELETE', timeoutMs: 20000 });
+    if (it) delete obState.observed[it.symbol];
+    obState.items = (obState.items || []).filter(function(x) { return String(x.id) !== String(id); });
+    obToast('Removed ' + label + ' from observations', 'ok');
+    obSyncMatchButtons();
+    obRender();
+    if (obState.started) await obLoad(false);
+  } catch (e) {
+    var emsg = (e && e.message) ? e.message : String(e);
+    obToast('Remove failed: ' + emsg, 'err');
+    if (/not found|already removed/i.test(emsg) && obState.started) await obLoad(false);
+  }
+}
+
+obBindListOnce();
+setTimeout(obPreload, 2500);
