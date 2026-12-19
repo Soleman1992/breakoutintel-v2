@@ -5775,3 +5775,57 @@ async function obRemove(id) {
 
 obBindListOnce();
 setTimeout(obPreload, 2500);
+
+// ----- Watchlist & Price‑alert (client‑side only) -----
+const WS_KEY = 'breakoutWatchlist';
+function loadWatchlist(){ return JSON.parse(localStorage.getItem(WS_KEY)||'[]'); }
+function saveWatchlist(arr){ localStorage.setItem(WS_KEY, JSON.stringify(arr)); }
+// Display watchlist at top of the directory page
+function renderWatchlist(){
+  const wl = loadWatchlist();
+  if(!wl.length) return;
+  const bar = document.createElement('div');
+  bar.style.margin='8px 0'; bar.style.fontWeight='bold';
+  bar.textContent = 'Saved symbols: '+wl.join(', ');
+  const main = document.getElementById('main');
+  const header = document.querySelector('.sd-header');
+  if(header) header.parentNode.insertBefore(bar, header);
+}
+if(document.getElementById('sd-main')) renderWatchlist();
+
+// Price‑alert widget
+const ALERT_KEY = 'breakoutPriceAlerts';
+function loadAlerts(){ return JSON.parse(localStorage.getItem(ALERT_KEY)||'[]'); }
+function saveAlerts(arr){ localStorage.setItem(ALERT_KEY, JSON.stringify(arr)); }
+// Add a small form to set an alert
+const alertForm = document.createElement('div');
+alertForm.style.margin='8px 0'; alertForm.style.padding='8px'; alertForm.style.background='#f0f0f0';
+alertForm.innerHTML = '<label>Symbol: <input type="text" id="alertSym" style="width:120px"></label> <label>Price: <input type="number" id="alertPrice" step="0.01" style="width:80px"></label> <button id="setAlertBtn">Set alert</button>';
+const main = document.getElementById('main');
+const header = document.querySelector('.sd-header');
+if(header) header.parentNode.insertBefore(alertForm, header);
+document.getElementById('setAlertBtn').addEventListener('click', ()=>{
+  const sym = document.getElementById('alertSym').value.trim().toUpperCase();
+  const price = parseFloat(document.getElementById('alertPrice').value);
+  if(!sym) return;
+  let alerts = loadAlerts();
+  alerts.push({sym, price, condition: '>='});
+  saveAlerts(alerts);
+  alert('Alert set for '+sym+' at $'+price);
+});
+// Check alerts every 5 minutes
+setInterval(async ()=>{
+  const alerts = loadAlerts();
+  for(const a of alerts){
+    try{
+      const resp = await fetch('/price?sym='+a.sym);
+      const data = await resp.json();
+      const price = data.price||0;
+      if(price >= a.price){
+        alert('Alert: '+a.sym+' is now $'+price.toFixed(2));
+        const newAlerts = alerts.filter(x=>x!==a);
+        saveAlerts(newAlerts);
+      }
+    }catch(e){/*ignore*/}
+  }
+},5*60*1000);
