@@ -108,11 +108,14 @@ describe('scannerDirectory routes', () => {
       const c = await requestJson(`${base}/DARVAS-BOX-BREAKOUT%20?refresh=true`);
       assert.equal(c.status, 200);
       assert.equal(c.body.data.scanner.id, 'darvas-box-breakout');
+      const d = await requestJson(`${base}/oneil-breakout?framework=1`);
+      assert.equal(d.status, 200);
     });
     assert.deepEqual(svc.calls, [
-      ['runScanner', 'minervini-trend-template', { refresh: false }],
-      ['runScanner', 'oneil-breakout', { refresh: true }],
-      ['runScanner', 'darvas-box-breakout', { refresh: true }],
+      ['runScanner', 'minervini-trend-template', { refresh: false, withFramework: false }],
+      ['runScanner', 'oneil-breakout', { refresh: true, withFramework: false }],
+      ['runScanner', 'darvas-box-breakout', { refresh: true, withFramework: false }],
+      ['runScanner', 'oneil-breakout', { refresh: false, withFramework: true }],
     ]);
   });
 
@@ -136,7 +139,7 @@ describe('scannerDirectory routes', () => {
       assert.equal(res.status, 404);
       assert.deepEqual(res.body, { ok: false, error: 'Unknown scanner id' });
     });
-    assert.deepEqual(svc.calls, [['runScanner', 'qglp-core', { refresh: false }]]);
+    assert.deepEqual(svc.calls, [['runScanner', 'qglp-core', { refresh: false, withFramework: false }]]);
   });
 
   test('service errors become honest 500 JSON responses', async () => {

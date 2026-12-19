@@ -42,7 +42,8 @@ module.exports = function scannerDirectoryRoutes(scannerDirectory) {
     }
     try {
       const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
-      const out = await scannerDirectory.runScanner(id, { refresh });
+      const withFramework = req.query.framework === '1' || req.query.framework === 'true';
+      const out = await scannerDirectory.runScanner(id, { refresh, withFramework });
       if (!out) return res.status(404).json({ ok: false, error: 'Unknown scanner id' });
       res.json({ ok: true, data: out });
     } catch (e) {

@@ -21,6 +21,14 @@ const {
   normalizeBars,
   trailingReturnPct,
 } = require('../engines/swingIndicators');
+const {
+  computeBreadth,
+  computeRegimeChecks,
+  computeStockChecks,
+  STOCK_CHECK_CATALOG,
+  REGIME_CHECK_CATALOG,
+  HYPE_NOTE,
+} = require('../engines/swingFramework');
 
 function envInt(name, fallback, min, max) {
   const n = parseInt(process.env[name], 10);
@@ -331,9 +339,11 @@ class ScannerDirectoryService {
     const context = {
       at: now,
       factsBySymbol,
+      benchmarkBars: benchNorm,
       benchmarkBarsCount: benchNorm.length,
       benchmarkReturn6MPct: benchmarkReturn,
       benchmarkAvailable: benchNorm.length > 0,
+      breadth: computeBreadth(barsMap),
       version: cacheVersion,
       entries: entries,
     };
@@ -430,7 +440,7 @@ class ScannerDirectoryService {
     };
   }
 
-  async _evaluate(def, contexts, entries) {
+  async _evaluate(def, contexts, entries, opts = {}) {
     const startedAt = this.now();
     const now = this.now();
     const isFund = def.category === 'fundamental';
@@ -532,6 +542,54 @@ class ScannerDirectoryService {
       }))
       .sort((a, b) => b.missingSymbols - a.missingSymbols || a.criterion.localeCompare(b.criterion));
 
+    let framework = null;
+    if (def.category === 'swing' && opts.withFramework === true) {
+      const bench = normalizeBars(ctx.benchmarkBars || []);
+      const breadth = ctx.breadth || null;
+      const matchSymbols = matches.map(m => m.symbol);
+      let matchBars = new Map();
+      const matchFundamentals = new Map();
+      if (matchSymbols.length) {
+        if (this.barStore && typeof this.barStore.getDailyMany === 'function') {
+          try {
+            matchBars = await this.barStore.getDailyMany(matchSymbols, 400);
+          } catch (e) {
+            console.warn('[ScannerDirectory] framework bars read failed:', e.message);
+            matchBars = new Map();
+          }
+        }
+        if (this.fundamentals && typeof this.fundamentals.getCachedMany === 'function') {
+          try {
+            const rows = await this.fundamentals.getCachedMany(matchSymbols);
+            for (const [sym, row] of rows || []) {
+              const built = row && typeof this.fundamentals.factsFromRow === 'function'
+                ? this.fundamentals.factsFromRow(row)
+                : null;
+              if (built && built.facts) matchFundamentals.set(sym, built.facts);
+            }
+          } catch (e) {
+            console.warn('[ScannerDirectory] framework fundamentals read failed:', e.message);
+          }
+        }
+      }
+      for (const m of matches) {
+        const bars = matchBars.get(m.symbol) || [];
+        const facts = factsMap.get(m.symbol) || computeSwingFacts(bars, bench);
+        m.framework = computeStockChecks(bars, facts, {
+          benchmarkBars: bench,
+          fundamentals: matchFundamentals.get(m.symbol) || null,
+        });
+      }
+      framework = {
+        generatedAt: new Date(this.now()).toISOString(),
+        regime: computeRegimeChecks(bench, breadth),
+        regimeCatalog: REGIME_CHECK_CATALOG,
+        stockCatalog: STOCK_CHECK_CATALOG,
+        breadth,
+        note: HYPE_NOTE,
+      };
+    }
+
     return {
       scanner: publicDefinition(def),
       generatedAt: new Date(now).toISOString(),
@@ -551,6 +609,7 @@ class ScannerDirectoryService {
         truncated: counts.insufficient > insufficientSamples.length,
       },
       coverage: this._coverageFor(def, ctx, contexts, counts.evaluated, entries || []),
+      framework,
       disclaimer: DATA_DISCLAIMER,
     };
   }
@@ -571,7 +630,7 @@ class ScannerDirectoryService {
       contexts.technical = await this._loadTechnicalContext(entries, u.version, opts);
     }
     
-    return this._evaluate(def, contexts, entries, u);
+    return this._evaluate(def, contexts, entries, { withFramework: opts.withFramework === true });
   }
 
   async runSummaries(opts = {}) {

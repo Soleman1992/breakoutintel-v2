@@ -4513,7 +4513,9 @@ async function sdOpen(id, refresh) {
   if (main) main.scrollTop = 0;
 
   try {
-    var path = '/scanner-directory/' + encodeURIComponent(id) + (refresh ? '?refresh=1' : '');
+    var qs = ['framework=1'];
+    if (refresh) qs.push('refresh=1');
+    var path = '/scanner-directory/' + encodeURIComponent(id) + (qs.length ? '?' + qs.join('&') : '');
     var data = await sdFetchJson(path, refresh ? 45000 : 30000);
     if (token !== sdState.detailToken || sdState.selected !== id) return;
     sdState.detail = data;
@@ -4777,7 +4779,139 @@ function sdSnapHtml(m, sc) {
   '</div>';
 }
 
-function sdMatchHtml(m, sc) {
+var FW_GROUP_ORDER = ['trend', 'pattern', 'event', 'derivatives', 'fundamental', 'academic'];
+var FW_GROUP_LABELS = {
+  trend: 'Trend & momentum',
+  pattern: 'Chart patterns',
+  event: 'Event-driven',
+  derivatives: 'India derivatives',
+  fundamental: 'Fundamentals',
+  academic: 'Academic factors'
+};
+var FW_CORE_ORDER = ['tsmom', 'high52proximity', 'high20', 'rs6m', 'stage2', 'vcp', 'pocketPivot', 'episodicPivot', 'momentumBurst4', 'gapHold', 'darvasBox'];
+var FW_CORE_SHORT = {
+  tsmom: '200DMA', high52proximity: '52W high', high20: '20D high', rs6m: 'RS 6M',
+  stage2: 'Stage 2', vcp: 'VCP', pocketPivot: 'Pocket', episodicPivot: 'Episodic',
+  momentumBurst4: '4% Burst', gapHold: 'Gap hold', darvasBox: 'Darvas'
+};
+
+function fwStatus(c) {
+  return c && (c.status === 'pass' || c.status === 'fail') ? c.status : 'na';
+}
+
+function fwStatusLabel(st) {
+  return st === 'pass' ? 'PASS' : st === 'fail' ? 'FAIL' : 'N/A';
+}
+
+function fwGlyph(st) {
+  return st === 'pass' ? '&#10003;' : st === 'fail' ? '&#10007;' : '&#8212;';
+}
+
+function fwTickHtml(status) {
+  var st = fwStatus({ status: status });
+  return '<span class="fw-tick ' + st + '" title="' + fwStatusLabel(st) + '">' + fwGlyph(st) + ' ' + fwStatusLabel(st) + '</span>';
+}
+
+function fwMerge(catalog, results) {
+  var byId = {};
+  (results || []).forEach(function(r) { if (r && r.id) byId[r.id] = r; });
+  return (catalog || []).map(function(def) {
+    var r = byId[def.id] || {};
+    return {
+      id: def.id,
+      group: def.group || 'market',
+      label: def.label || def.id,
+      expected: def.expected || '',
+      note: def.note || '',
+      actual: r.actual == null || r.actual === '' ? '—' : String(r.actual),
+      status: fwStatus(r)
+    };
+  });
+}
+
+function fwCheckHtml(c) {
+  return '<div class="fw-check ' + c.status + '">' +
+    '<div class="fw-check-top"><span class="fw-check-l">' + escHtml(c.label) + '</span>' + fwTickHtml(c.status) + '</div>' +
+    '<div class="fw-check-exp">Expected: ' + escHtml(c.expected || '—') + '</div>' +
+    '<div class="fw-check-act">Observed: ' + escHtml(c.actual) + '</div>' +
+    (c.note ? '<div class="fw-check-note">' + escHtml(c.note) + '</div>' : '') +
+  '</div>';
+}
+
+function fwRegimeHtml(fw) {
+  if (!fw) return '';
+  var checks = fwMerge(fw.regimeCatalog, fw.regime);
+  var pass = 0, fail = 0, na = 0;
+  checks.forEach(function(c) {
+    if (c.status === 'pass') pass++;
+    else if (c.status === 'fail') fail++;
+    else na++;
+  });
+  var b = fw.breadth || {};
+  var stats = [];
+  var addStat = function(label, val) {
+    if (val == null || val === '') return;
+    stats.push('<span class="fw-bstat">' + escHtml(label) + '<b>' + escHtml(val) + '</b></span>');
+  };
+  addStat('Universe', b.symbols != null ? sdFmtNum(b.symbols) + ' symbols' : null);
+  addStat('Up ≥4% today', b.up4Pct != null ? sdFmtNum(b.up4Pct) + '% (' + sdFmtNum(b.up4) + ')' : null);
+  addStat('Above 20-DMA', b.above20Pct != null ? sdFmtNum(b.above20Pct) + '%' : null);
+  addStat('Above 50-DMA', b.above50Pct != null ? sdFmtNum(b.above50Pct) + '%' : null);
+  addStat('New 52W highs / lows', b.eligible52 ? sdFmtNum(b.newHighs52) + ' / ' + sdFmtNum(b.newLows52) : null);
+  addStat('Breadth as of', b.asOf || null);
+  return '<div class="fw-panel">' +
+    (stats.length ? '<div class="fw-breadth">' + stats.join('') + '</div>' : '') +
+    '<div class="fw-regime-grid">' + checks.map(fwCheckHtml).join('') + '</div>' +
+    (fw.note ? '<div class="fw-note">' + escHtml(fw.note) + '</div>' : '') +
+  '</div>';
+}
+
+function fwMatchChecks(m, fw) {
+  if (!m || !m.framework || !Array.isArray(m.framework.checks)) return [];
+  return fwMerge(fw && fw.stockCatalog, m.framework.checks);
+}
+
+function fwStripHtml(m, fw) {
+  var checks = fwMatchChecks(m, fw);
+  if (!checks.length) return '';
+  var byId = {};
+  checks.forEach(function(c) { byId[c.id] = c; });
+  var parts = [];
+  FW_CORE_ORDER.forEach(function(id) {
+    var c = byId[id];
+    if (!c) return;
+    var shortLabel = FW_CORE_SHORT[id] || c.label;
+    var title = shortLabel + ' — ' + fwStatusLabel(c.status) + ': ' + c.actual;
+    parts.push('<span class="fw-chip ' + c.status + '" title="' + escHtml(title) + '">' +
+      fwGlyph(c.status) + ' ' + escHtml(shortLabel) + '</span>');
+  });
+  if (!parts.length) return '';
+  var s = m.framework.summary || {};
+  parts.push('<span class="fw-chip fw-chip-sum" title="Full theory checklist: pass / fail / unavailable">' +
+    (s.pass || 0) + ' pass, ' + (s.fail || 0) + ' fail, ' + (s.na || 0) + ' n/a</span>');
+  return '<div class="fw-strip">' + parts.join('') + '</div>';
+}
+
+function fwDetailHtml(m, fw) {
+  var checks = fwMatchChecks(m, fw);
+  if (!checks.length) return '';
+  var groups = {};
+  checks.forEach(function(c) { (groups[c.group] = groups[c.group] || []).push(c); });
+  var order = FW_GROUP_ORDER.filter(function(g) { return groups[g] && groups[g].length; });
+  Object.keys(groups).forEach(function(g) { if (order.indexOf(g) === -1) order.push(g); });
+  var s = m.framework.summary || {};
+  var body = order.map(function(g) {
+    return '<div class="fw-group-h">' + escHtml(FW_GROUP_LABELS[g] || g) + '</div>' +
+      '<div class="fw-detail-grid">' + groups[g].map(fwCheckHtml).join('') + '</div>';
+  }).join('');
+  return '<div class="fw-detail">' +
+    '<div class="fw-group-h fw-detail-title">Theory framework checklist (not scanner rules)' +
+      '<span class="fw-sum">' + (s.pass || 0) + ' pass · ' + (s.fail || 0) + ' fail · ' + (s.na || 0) + ' unavailable</span>' +
+    '</div>' + body +
+  '</div>';
+}
+
+function sdMatchHtml(m, sc, fw) {
   var isSwing = sc.category === 'swing';
   var q = m.quote || {};
   var mt = m.metrics || {};
@@ -4832,6 +4966,7 @@ function sdMatchHtml(m, sc) {
         '<div class="sd-match-quote">' + quoteBits.join('') +
           (extraBits.length ? '<span class="sd-q-meta">' + escHtml(extraBits.join(' · ')) + '</span>' : '') +
         '</div>' +
+        (isSwing ? fwStripHtml(m, fw) : '') +
       '</div>' +
       '<span class="sd-match-actions">' +
         '<button type="button" class="sd-btn sd-ob-btn' + (obIsObserved(m.symbol) ? ' on' : '') + '"' +
@@ -4847,6 +4982,7 @@ function sdMatchHtml(m, sc) {
       '</span>' +
     '</summary>' +
     sdSnapHtml(m, sc) +
+    (isSwing ? fwDetailHtml(m, fw) : '') +
     '<div class="sd-match-body">' + crits + '</div>' +
   '</details>';
 }
@@ -4885,7 +5021,8 @@ function sdMatchesListHtml(d) {
   var total = list.length;
   var limit = sdState.matchExpanded ? total : Math.min(total, SD_MATCH_LIMIT);
   var sc = d.scanner || {};
-  var html = list.slice(0, limit).map(function(m) { return sdMatchHtml(m, sc); }).join('');
+  var fw = d.framework || null;
+  var html = list.slice(0, limit).map(function(m) { return sdMatchHtml(m, sc, fw); }).join('');
   if (total > SD_MATCH_LIMIT) {
     html += '<div class="sd-match-more">' +
       (sdState.matchExpanded
@@ -5079,6 +5216,16 @@ function sdRenderDetail() {
   '</div>');
 
   parts.push(sdSection('Universe coverage', 'Inputs available at evaluation time', sdCoverageHtml(d)));
+
+  if (isSwing && d.framework) {
+    var fwChecks = fwMerge(d.framework.regimeCatalog, d.framework.regime);
+    var fwPass = fwChecks.filter(function(c) { return c.status === 'pass'; }).length;
+    var fwBreadth = d.framework.breadth || {};
+    parts.push(sdSection('Market-timing & breadth checklist',
+      fwPass + ' of ' + fwChecks.length + ' regime rules passed' + (fwBreadth.asOf ? ' · breadth as of ' + fwBreadth.asOf : ''),
+      fwRegimeHtml(d.framework)));
+  }
+
   parts.push(sdSection('Matches', matched + ' of ' + evaluated + ' evaluated', sdMatchesHtml(d)));
 
   var gaps = Array.isArray(d.dataGaps) ? d.dataGaps : [];
